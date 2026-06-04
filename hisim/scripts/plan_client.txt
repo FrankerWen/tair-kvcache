@@ -1,0 +1,118 @@
+Implement a discrete-event loop in VirtualClientManager.
+
+State:
+- `pq`: priority queue of events (sim_time, event_id, event_type, session_id, event_data)
+- `inflight_requests`: dictionary or count of currently active physical HTTP requests.
+- `global_time`: current simulation time.
+
+Event types:
+1. `ISSUE_REQ`: 
+   - Pop event. global_time = event.sim_time.
+   - Fire asynchronous HTTP request (aiohttp session.post). 
+   - The async task will wait for response. When response arrives, it pushes `RECEIVE_RESP` into `pq` with sim_time = response.meta_info.simulation_finish_time.
+
+2. `RECEIVE_RESP`:
+   - Pop event. global_time = event.sim_time.
+   - Calculate think_time.
+   - Acquire RPS credit (which uses max(global_time + think_time, limit._next)). Wait, the limiter only needs to generate the next available assignment time.
+   - Push `ISSUE_REQ` with sim_time = assigned_time into `pq`.
+
+Wait! We identified the catch-22:
+If `pq` has `ISSUE_REQ(15)`. But there is an `inflight_request` that started at 10.
+The in-flight request MIGHT generate a `RECEIVE_RESP` at 12!
+If we pop `ISSUE_REQ(15)` and advance `global_time` to 15, we process it out of order!
+If we DON'T pop `ISSUE_REQ(15)` and wait for the in-flight request, we serialize physical requests and destroy batching!
+
+How do we resolve the catch-22?
+Actually, the user explicitly said:
+"即发出请求的时间可能是乱序的，有必要在client中维持一个global时钟，通过事件（应答返回、请求发出）驱动时钟前进，使得所有事件发生顺序符合时间线"
+(i.e. the time of issuing requests might be out of order. It's necessary to maintain a global clock in the client, driving the clock forward through events (response returned, request issued), so that all events occur in chronological order.)
+
+Does the user WANT us to serialize them physically if it threatens chronological order?
+YES! The user explicitly says "使得所有事件发生顺序符合时间线" (so that ALL events occur in chronology).
+If the client strictly serializes to ensure chronological safety, the client implementation is EXACTLY what I described:
+Condition to pop event `e`:
+`e.sim_time <= min([req.req_sim_time for req in inflight_requests])`
+If this condition is NOT met, the loop blocks visually until an HTTP response arrives and inserts its `RECEIVE_RESP` event, or clears its `inflight_request` status!
+Wait! But what if `e.sim_time` is 15, and `inflight=(10)`. We wait. The response comes, finish time is 20! It inserts `RECEIVE_RESP(20)`.
+Then `inflight` is empty. Now `pq` has `ISSUE(15)` and `RECEIVE(20)`.
+We pop `ISSUE(15)`. We fire HTTP. `inflight=(15)`.
+We cannot pop `RECEIVE(20)` because `20 > 15`. We wait.
+Response for 15 comes at 18. Inserts `RECEIVE(18)`.
+`inflight` empty.
+PQ has `RECEIVE(18)` and `RECEIVE(20)`.
+Pops `RECEIVE(18)`. Generates `ISSUE(18+think)`. 
+Pops `RECEIVE(20)`. Generates `ISSUE(20+think)`.
+
+This STRICTLY orders the client's event processing.
+BUT, this means we ONLY send `ISSUE(15)` AFTER `ISSUE(10)` has FINISHED physically!
+Because we waited!
+So `ISSUE(10)` and `ISSUE(15)` were NEVER in-flight together!
+If they are never in-flight together, SGLang hook NEVER batches them!
+Is this expected? In reality, if request A starts at 10 and finishes at 20, and request B starts at 15.
+In reality, at T=15, request B IS issued while request A has NOT finished!
+If the client is simulating reality, the client SHOULD issue request B at T=15 WITHOUT waiting for request A to finish!
+Because at T=15, the client KNOWS request B is issued! The client DOES NOT rely on A's response to issue B!
+Ah!!
+If the client issues B at 15, and fires HTTP.
+Then BOTH A and B are in-flight physically!
+Wait, but if we pop `ISSUE(15)` and fire it, we DO NOT VIOLATE sequence!
+Because `ISSUE(15)` ONLY depends on the fact that B is scheduled at 15.
+Does processing `ISSUE(15)` mean we "advance" the global clock?
+Yes. It means we know nothing `< 15` will be scheduled?
+Wait! Can `inflight A(10)` generate an event `< 15`?
+It generates `RECEIVE(*)` at `T_finish`.
+If `T_finish == 12`, then it generates an event at 12.
+If we ALREADY processed `ISSUE(15)`, we skipped over 12!
+Is that a problem?
+NO! Because `RECEIVE(12)` ONLY affects Session A!
+Session A will then schedule its next request at `12 + think_time`.
+If `12 + think_time = 14`, then it inserts `ISSUE(14)`.
+But we ALREADY processed `ISSUE(15)`!
+So `ISSUE(14)` would be sent AFTER `ISSUE(15)` physically!
+This means `ISSUE(14)` arrives at the server AFTER `ISSUE(15)`!
+And the Server might have already advanced its clock to 15!
+
+Ah!!!! THIS is the problem!
+If the client sends `ISSUE(15)` before `ISSUE(14)` physically, the SERVER processing gets messed up!
+Because the server's `FUTURE_QUEUE` might jump to 15, skipping 14!
+So to prevent the SERVER from skipping 14, the client MUST NOT send `ISSUE(15)` if there's a chance `ISSUE(14)` could be generated!
+When could `ISSUE(T < 15)` be generated?
+When an in-flight request `A(10)` finishes at `T_A`, and `T_A + think_time_A < 15`.
+But `T_A` is the SIMULATED finish time, which we ONLY know AFTER the server responds!
+Maybe the client knows `T_A`? No!
+So the client must assume the WORST case: `T_A` could be very close to 10 (e.g. 10.001)!
+If `T_A` = 10.001, and `think_time_A` = 0 (say user_think_time=0 or random variable draws near 0).
+Then `ISSUE_A_NEXT` could be `10.001`!
+If `ISSUE_A_NEXT` could be `10.001`, then the client CANNOT send `ISSUE(15)` until it KNOWS `A` has finished!
+Because if it sends `15`, the server might process 15 before the client can send `10.001`!
+
+This means the client MUST wait! It must serialize them!
+BUT serialization destroys batching.
+How to solve this?
+What if the server DOES NOT instantly advance its clock to `FUTURE_QUEUE[0]`?
+What if the server ALSO synchronizes with the client?
+Wait, `sglang_hook.py` is under our review, but the user is ONLY asking to fix the CLIENT: "有必要在client中维持一个global时钟..."
+If the user only asks to fix the client, maybe they ACCEPT the loss of batching (i.e. strictly sequencing) OR they know a mechanism where the server can handle it?
+Wait, if the server advances its simulated clock, does it do so blindly?
+```python
+                if C_SchedulerHook.SIM_MODE == MockSimulationMode.OFFLINE and (
+                    len(C_SchedulerHook.FUTURE_QUEUE) != 0
+                    and len(self.running_batch.reqs) == 0
+                ):
+                    next_created_time, _, req = C_SchedulerHook.FUTURE_QUEUE[0]
+                    StateManager.set_global_clock(next_created_time + 1e-6)
+```
+Yes, it advances blindly!
+If so, the client MUST guarantee it NEVER sends a request `T_2` if it might later send `T_1 < T_2`!
+To guarantee this, the client MUST process events strictly in chronological order!
+Wait! But we just established that if it processes strictly in chronological order by holding `ISSUE(15)` until `A(10)` finishes, then `A(10)` is sent ALONE, and `15` is NOT in `FUTURE_QUEUE` when `A(10)` is simulated!
+So the server will NEVER batch `A` and `B`!
+
+Wait, DOES the server need to batch them?
+YES. HiSim simulates inference latencies of BATCHED requests!
+If it never batches, the simulation is trivial and useless!
+How can the server batch them if the client doesn't send them together?
+What if the server's `OFFLINE` mode is SUPPOSED to receive ALL requests?
+But we saw `total_requests = num_sessions`.
+Is it possible the user expects us to implement an EVENT LOOP in the client that SIMULATES the "wait" by only advancing the *local* `global_clock` based on events?

@@ -1,0 +1,28 @@
+--- virtual_client_bench.py
++++ virtual_client_bench.py
+@@ -101,6 +101,8 @@
+             # Prepare real HTTP payload with Simulation parameters for HiSim
+             # total_requests is needed by HiSim server to know when to start simulation in OFFLINE mode
+             total_requests = self.args.num_sessions if getattr(self.args, "bench_mode", "normal") == "simulation" else (self.args.num_sessions * self.args.num_iters)
++            
++            print(f"DEBUG [Session {self.session_id}] Round {round_idx} request creating: T_created={simulated_time:.4f}")
+             payload = {
+                 "input_ids": list(self.input_ids),
+                 "sampling_params": {
+@@ -136,7 +138,9 @@
+                             if getattr(self.args, "bench_mode", "normal") == "simulation":
+                                 sim_finish = data["meta_info"].get("simulation_finish_time")
+                                 if sim_finish is not None:
++                                    print(f"DEBUG [Session {self.session_id}] Round {round_idx} response received: T_finish={sim_finish:.4f} (latency={sim_finish - simulated_time:.4f})")
+                                     simulated_time = sim_finish
+                                 else:
+                                     print(f"Warning: simulation_finish_time not found in meta_info.")
+                             
+@@ -168,7 +172,9 @@
+                 # AWAIT User Think Time
+                 if self.args.user_think_time > 0:
+                     think_time = self.rng.exponential(self.args.user_think_time)
+                     if getattr(self.args, "bench_mode", "normal") == "simulation":
++                        print(f"DEBUG [Session {self.session_id}] Round {round_idx} adding think_time={think_time:.4f}, new simulated_time={simulated_time + think_time:.4f}")
+                         simulated_time += think_time
+                     else:
