@@ -2,6 +2,7 @@ from dataclasses import asdict
 import asyncio
 import json
 import os
+import time
 from typing import Iterator, Optional
 import numpy as np
 import torch
@@ -20,9 +21,11 @@ from hisim.dataset import (
     BaseDataset,
 )
 
+if os.getenv("HISIM_SIMULATION_MODE") is None:
+    os.environ["HISIM_SIMULATION_MODE"] = "OFFLINE"
+
 # hook the sglang implementation
-if not torch.cuda.is_available():
-    # CPU Platform
+if os.getenv("HISIM_SIMULATION_MODE") or not torch.cuda.is_available():
     hisim_hook.install_module_hooks([sgl_kernel_hook.M_SGLangKernelLoadUtilHook])
 hisim_hook.install_class_hooks(
     [
@@ -35,12 +38,9 @@ hisim_hook.install_class_hooks(
     ]
 )
 
-HISIM_OUTPUT_DIR = "/tmp/hisim/simulation"
+HISIM_OUTPUT_DIR = os.getenv("HISIM_OUTPUT_DIR", "/tmp/hisim/simulation")
 HISIM_METRICS_PATH = f"{HISIM_OUTPUT_DIR}/metrics.json"
 os.environ["HISIM_OUTPUT_DIR"] = HISIM_OUTPUT_DIR
-
-if os.getenv("HISIM_SIMULATION_MODE") is None:
-    os.environ["HISIM_SIMULATION_MODE"] = "OFFLINE"
 
 # The sglang must be imported after the hook installer
 from sglang.srt.entrypoints.engine import Engine  # noqa
@@ -53,6 +53,211 @@ from hisim.simulation.sglang.version import COMPATIBLE_VERSIONS  # noqa
 
 logger = get_logger("hisim")
 
+_MINIMAL_REPLAY_MAX_TOTAL_TOKENS = 1024
+_MINIMAL_REPLAY_CHUNKED_PREFILL_SIZE = 128
+
+
+def _minimal_replay_enabled() -> bool:
+    return os.getenv("HISIM_SGLANG_MINIMAL_PROTOTYPE", "1") != "0"
+
+
+def _cuda_device_count() -> int:
+    try:
+        if torch.cuda.is_available():
+            return int(torch.cuda.device_count())
+    except Exception:
+        pass
+    return 0
+
+
+def _runtime_snapshot() -> dict:
+    snapshot = {
+        "pid": os.getpid(),
+        "ppid": os.getppid(),
+        "cpu_count": os.cpu_count(),
+        "cuda_available": bool(torch.cuda.is_available()),
+        "cuda_device_count": _cuda_device_count(),
+    }
+    try:
+        import resource
+
+        snapshot["rss_kb"] = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    except Exception:
+        pass
+    return snapshot
+
+
+def _server_args_snapshot(server_args: ServerArgs) -> dict:
+    fields = (
+        "model_path",
+        "served_model_name",
+        "device",
+        "load_format",
+        "tp_size",
+        "pp_size",
+        "dp_size",
+        "ep_size",
+        "mem_fraction_static",
+        "max_total_tokens",
+        "chunked_prefill_size",
+        "disable_cuda_graph",
+        "disable_overlap_schedule",
+        "skip_server_warmup",
+        "tokenizer_worker_num",
+        "page_size",
+    )
+    return {name: getattr(server_args, name, None) for name in fields}
+
+
+def _append_engine_init_debug(phase: str, server_args: ServerArgs, **extra) -> None:
+    try:
+        os.makedirs(HISIM_OUTPUT_DIR, exist_ok=True)
+        debug_path = os.path.join(HISIM_OUTPUT_DIR, "engine_init_debug.jsonl")
+        payload = {
+            "phase": phase,
+            "ts": time.time(),
+            "server_args": _server_args_snapshot(server_args),
+            "runtime": _runtime_snapshot(),
+            **extra,
+        }
+        with open(debug_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+    except Exception as exc:
+        logger.warning("Failed to write engine init debug record: %s", exc)
+
+
+class _EnvTraceReplayTimePredictor:
+    def __init__(self, batches: list[dict], fallback_s: float) -> None:
+        self.batches = batches
+        self.fallback_s = fallback_s
+        self.index = 0
+
+    def predict_infer_time(self, batch) -> float:
+        request_info = batch.request_info() if hasattr(batch, "request_info") else []
+        if self.index < len(self.batches):
+            row = self.batches[self.index]
+            duration_s = float(row.get("duration_s") or self.fallback_s)
+            expected_request_info = row.get("request_info")
+        else:
+            duration_s = self.fallback_s
+            expected_request_info = None
+        _write_compare_event(
+            "trace_replay_predictor_child",
+            batch_index=self.index,
+            duration_s=duration_s,
+            request_info=request_info,
+            expected_request_info=expected_request_info,
+            matched=(
+                expected_request_info is None
+                or sorted(expected_request_info) == sorted(request_info)
+            ),
+        )
+        self.index += 1
+        return duration_s
+
+
+def _write_compare_event(event: str, **payload) -> None:
+    try:
+        from hisim_sglang_compare import event_log
+
+        event_log.configure(
+            os.getenv("HISIM_SGLANG_CMP_OUT_DIR") or HISIM_OUTPUT_DIR,
+            source=os.getenv("HISIM_SGLANG_CMP_SOURCE", "hisim_replay"),
+        )
+        event_log.write_event(event, phase="instant", **payload)
+    except Exception:
+        pass
+
+
+def _install_trace_replay_predictor_from_env() -> None:
+    path = os.getenv("HISIM_TRACE_REPLAY_BATCHES_PATH")
+    if not path:
+        return
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        batches = data.get("batches", data) if isinstance(data, dict) else data
+        if not isinstance(batches, list):
+            raise ValueError("trace replay batches payload is not a list")
+        fallback_s = float(os.getenv("HISIM_TRACE_REPLAY_FALLBACK_S", "0.001"))
+    except Exception as exc:
+        logger.error(
+            "Failed to load trace replay predictor batches from %s: %s",
+            path,
+            exc,
+        )
+        raise
+
+    predictor = _EnvTraceReplayTimePredictor(batches=batches, fallback_s=fallback_s)
+    from hisim.simulation.manager.config import ConfigManager
+
+    ConfigManager.get_inference_time_predictor = classmethod(
+        lambda cls, model, hw, sched_config: predictor
+    )
+    _write_compare_event(
+        "hisim_predictor_child_patched",
+        replay_batch_count=len(batches),
+        fallback_s=fallback_s,
+        batches_path=path,
+    )
+
+
+def _normalize_minimal_replay_args(server_args: ServerArgs) -> None:
+    server_args.disable_cuda_graph = True
+    if not _minimal_replay_enabled():
+        return
+
+    server_args.disable_overlap_schedule = True
+
+    if getattr(server_args, "device", None) != "cuda":
+        return
+
+    visible_gpus = _cuda_device_count()
+    if visible_gpus and server_args.tp_size > visible_gpus:
+        logger.warning(
+            "Clamping replay tp_size from %s to visible CUDA device count %s.",
+            server_args.tp_size,
+            visible_gpus,
+        )
+        server_args.tp_size = visible_gpus
+
+    if server_args.tp_size != 1:
+        logger.warning(
+            "Minimal replay mode reduces tp_size from %s to 1 to avoid Engine init SIGKILL.",
+            server_args.tp_size,
+        )
+        server_args.tp_size = 1
+
+    if (
+        server_args.max_total_tokens is None
+        or server_args.max_total_tokens > _MINIMAL_REPLAY_MAX_TOTAL_TOKENS
+    ):
+        logger.warning(
+            "Minimal replay mode clamps max_total_tokens from %s to %s.",
+            server_args.max_total_tokens,
+            _MINIMAL_REPLAY_MAX_TOTAL_TOKENS,
+        )
+        server_args.max_total_tokens = _MINIMAL_REPLAY_MAX_TOTAL_TOKENS
+
+    if (
+        server_args.chunked_prefill_size is None
+        or server_args.chunked_prefill_size > _MINIMAL_REPLAY_CHUNKED_PREFILL_SIZE
+    ):
+        logger.warning(
+            "Minimal replay mode clamps chunked_prefill_size from %s to %s.",
+            server_args.chunked_prefill_size,
+            _MINIMAL_REPLAY_CHUNKED_PREFILL_SIZE,
+        )
+        server_args.chunked_prefill_size = _MINIMAL_REPLAY_CHUNKED_PREFILL_SIZE
+
+
+def _run_hisim_scheduler_process(*args, **kwargs):
+    _install_trace_replay_predictor_from_env()
+
+    from sglang.srt.managers.scheduler import run_scheduler_process
+
+    return run_scheduler_process(*args, **kwargs)
+
 
 if sglang_version not in COMPATIBLE_VERSIONS:
     logger.warning(
@@ -64,11 +269,21 @@ if sglang_version not in COMPATIBLE_VERSIONS:
 class SGLangBenchmarkRunner(BaseBenchmarkRunner):
     def __init__(self, server_args: ServerArgs):
         # disable some features which is not necessary for simulation.
-        server_args.disable_cuda_graph = True
-        # server_args.disable_overlap_schedule = True
+        _normalize_minimal_replay_args(server_args)
         # server_args.__post_init__()  # recall `__post_init__` due to some args had been modified.
         self.server_args = server_args
+        Engine.run_scheduler_process_func = staticmethod(_run_hisim_scheduler_process)
+        _append_engine_init_debug("before_engine_init", self.server_args)
+        logger.info(
+            "Initializing SGLang Engine for hisim replay: %s",
+            json.dumps(
+                _server_args_snapshot(self.server_args),
+                ensure_ascii=False,
+                sort_keys=True,
+            ),
+        )
         self.engine = Engine(**asdict(server_args))
+        _append_engine_init_debug("after_engine_init", self.server_args)
 
         self._tokenizer: AutoTokenizer = None
 
@@ -142,6 +357,7 @@ class SGLangBenchmarkRunner(BaseBenchmarkRunner):
                 self.engine.async_generate(
                     prompt=req.prompt,
                     input_ids=req.token_ids,
+                    rid=getattr(req, "rid", None),
                     sampling_params={
                         "ignore_eos": True,
                         "max_new_tokens": req.output_length,

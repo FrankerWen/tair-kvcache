@@ -572,6 +572,7 @@ class C_SchedulerHook(BaseHook):
     LAST_CPU_TS: float = 0
     LAST_FLUSH_TS: float = 0
     HISIM_BATCH: HisimScheduleBatch = None
+    HISIM_BATCH_META: dict = {}
 
     OVERLAP_SCHEDULE: bool = False
 
@@ -843,7 +844,10 @@ class C_SchedulerHook(BaseHook):
 
             if ret.__class__.__name__ == "GenerationBatchResult":
                 hisim_batch = HisimScheduleBatch(reqs=[])
+                C_SchedulerHook.HISIM_BATCH_META = {}
+                mode = "UNKNOWN"
                 if batch.forward_mode.is_extend():
+                    mode = "EXTEND"
                     for req in batch.reqs:
                         hisim_batch.reqs.append(
                             FakeRequest(
@@ -853,6 +857,7 @@ class C_SchedulerHook(BaseHook):
                             )
                         )
                 elif batch.forward_mode.is_decode():
+                    mode = "DECODE"
                     for req in batch.reqs:
                         hisim_batch.reqs.append(
                             FakeRequest(
@@ -870,6 +875,25 @@ class C_SchedulerHook(BaseHook):
                         )
                     )
                     predicted_latency = float(predicted_latency)
+                    batch_index = StateManager.get_iteration() - 1
+                    C_SchedulerHook.HISIM_BATCH_META = {
+                        "batch_index": batch_index,
+                        "rank": {
+                            "tp": int(getattr(self, "tp_rank", 0) or 0),
+                            "dp": int(
+                                getattr(self, "dp_rank", 0)
+                                or getattr(self, "attn_dp_rank", 0)
+                                or 0
+                            ),
+                            "pp": int(getattr(self, "pp_rank", 0) or 0),
+                            "ep": int(getattr(self, "moe_ep_rank", 0) or 0),
+                        },
+                        "mode": mode,
+                        "rid_list": [
+                            getattr(req, "rid", "") for req in batch.reqs
+                        ],
+                        "request_info": hisim_batch.request_info(),
+                    }
 
                     forward_latency = 0
                     if C_SchedulerHook.SIM_MODE == MockSimulationMode.BLOCKING:
@@ -929,7 +953,12 @@ class C_SchedulerHook(BaseHook):
 
                 C_SchedulerHook.ITERATION_STATS.append(
                     {
-                        "requests": C_SchedulerHook.HISIM_BATCH.request_info(),
+                        **C_SchedulerHook.HISIM_BATCH_META,
+                        "requests": (
+                            C_SchedulerHook.HISIM_BATCH.request_info()
+                            if C_SchedulerHook.HISIM_BATCH is not None
+                            else []
+                        ),
                         "forward_latency": current_inference_dur,
                         "l2_load_latency": hicache_l2_load_dur,
                         "l2_backup_latency": hicache_l2_backup_dur,
@@ -1026,6 +1055,7 @@ class C_SchedulerHook(BaseHook):
             StateManager.reset()
             C_SchedulerHook.REQUEST_STATS.clear()
             C_SchedulerHook.ITERATION_STATS.clear()
+            C_SchedulerHook.HISIM_BATCH_META = {}
             C_SchedulerHook.LAST_CPU_TS = 0
             C_SchedulerHook.LAST_FLUSH_TS = time.time()
             C_SchedulerHook.OFFLINE_RECV_ALL_REQUEST = False
