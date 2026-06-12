@@ -206,6 +206,27 @@ class C_ModelRunnerHook(BaseHook):
                 ),
                 self.req_to_token_pool.size,
             )
+            StateManager.set_resolved_capacity(
+                int(self.max_total_num_tokens), int(self.max_running_requests)
+            )
+            try:
+                output_dir = Envs.output_dir()
+                os.makedirs(output_dir, exist_ok=True)
+                with open(f"{output_dir}/capacity.json", "w") as f:
+                    f.write(
+                        json.dumps(
+                            {
+                                "hisim_resolved_max_total_tokens": int(
+                                    self.max_total_num_tokens
+                                ),
+                                "hisim_resolved_max_running_requests": int(
+                                    self.max_running_requests
+                                ),
+                            }
+                        )
+                    )
+            except Exception as e:
+                logger.warning(f"Failed to dump resolved capacity. Error: {e}")
 
             return
 
@@ -927,6 +948,14 @@ class C_SchedulerHook(BaseHook):
 
                 metrics = calc_metrics(metrics_stats)
                 metrics["time_cost"] = time.time() - C_SchedulerHook.LAST_FLUSH_TS
+                (
+                    metrics["hisim_resolved_max_total_tokens"],
+                    metrics["hisim_resolved_max_running_requests"],
+                ) = StateManager.get_resolved_capacity()
+                capacity_path = f"{output_dir}/capacity.json"
+                if os.path.exists(capacity_path):
+                    with open(capacity_path) as f:
+                        metrics.update(json.load(f))
 
                 try:
                     with open(f"{output_dir}/metrics.json", "w") as f:

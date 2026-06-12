@@ -35,7 +35,7 @@ hisim_hook.install_class_hooks(
     ]
 )
 
-HISIM_OUTPUT_DIR = "/tmp/hisim/simulation"
+HISIM_OUTPUT_DIR = os.getenv("HISIM_OUTPUT_DIR", "/tmp/hisim/simulation")
 HISIM_METRICS_PATH = f"{HISIM_OUTPUT_DIR}/metrics.json"
 os.environ["HISIM_OUTPUT_DIR"] = HISIM_OUTPUT_DIR
 
@@ -61,6 +61,19 @@ if sglang_version not in COMPATIBLE_VERSIONS:
     )
 
 
+def _run_scheduler_process_with_hisim_hooks(*args, **kwargs):
+    # The scheduler runs in an SGLang subprocess. Importing this module as the
+    # process target installs hisim class hooks before SGLang builds scheduler
+    # and model-runner classes in spawn-based environments.
+    from sglang.srt.managers.scheduler import run_scheduler_process
+
+    return run_scheduler_process(*args, **kwargs)
+
+
+class HisimEngine(Engine):
+    run_scheduler_process_func = staticmethod(_run_scheduler_process_with_hisim_hooks)
+
+
 class SGLangBenchmarkRunner(BaseBenchmarkRunner):
     def __init__(self, server_args: ServerArgs):
         # disable some features which is not necessary for simulation.
@@ -68,7 +81,7 @@ class SGLangBenchmarkRunner(BaseBenchmarkRunner):
         # server_args.disable_overlap_schedule = True
         # server_args.__post_init__()  # recall `__post_init__` due to some args had been modified.
         self.server_args = server_args
-        self.engine = Engine(**asdict(server_args))
+        self.engine = HisimEngine(**asdict(server_args))
 
         self._tokenizer: AutoTokenizer = None
 

@@ -12,6 +12,7 @@ class DatasetArgs:
     min_output_len: int = -1
     max_output_len: int = -1
     prefix_hit_rate: Optional[float] = None
+    seed: Optional[int] = None
 
     @property
     def mean_input_length(self):

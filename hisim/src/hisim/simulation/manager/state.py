@@ -5,6 +5,8 @@ class StateManager:
     _current_inference_dur: float = 0
     _hicache_l2_load_dur: float = 0
     _hicache_l2_backup_dur: float = 0
+    _resolved_max_total_tokens: int | None = None
+    _resolved_max_running_requests: int | None = None
 
     @classmethod
     def reset(cls):
@@ -14,6 +16,8 @@ class StateManager:
         cls._current_inference_dur = 0
         cls._hicache_l2_backup_dur = 0
         cls._hicache_l2_load_dur = 0
+        cls._resolved_max_total_tokens = None
+        cls._resolved_max_running_requests = None
 
     @classmethod
     def inc_iteration(cls) -> None:
@@ -67,3 +71,14 @@ class StateManager:
     @classmethod
     def get_current_inference_dur(cls) -> float:
         return cls._current_inference_dur
+
+    @classmethod
+    def set_resolved_capacity(
+        cls, max_total_tokens: int | None, max_running_requests: int | None
+    ) -> None:
+        cls._resolved_max_total_tokens = max_total_tokens
+        cls._resolved_max_running_requests = max_running_requests
+
+    @classmethod
+    def get_resolved_capacity(cls) -> tuple[int | None, int | None]:
+        return cls._resolved_max_total_tokens, cls._resolved_max_running_requests

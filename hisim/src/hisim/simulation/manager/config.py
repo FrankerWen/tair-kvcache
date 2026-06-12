@@ -28,15 +28,26 @@ class ConfigManager:
 
     @classmethod
     def get_model_info(cls, hf_config: dict | None) -> ModelInfo:
-        if hf_config is not None:
+        config: dict = {}
+        try:
+            with open(Envs.config_path()) as f:
+                config = json.load(f)
+        except Exception:
+            config = {}
+        model_config = config.get("model")
+        if isinstance(model_config, dict) and model_config:
+            model = ModelInfo.from_config(model_config)
+            if model is None:
+                logger.error(
+                    f"Failed to initialize model information with configuration: {model_config}"
+                )
+        elif hf_config is not None:
             model = ModelInfo.from_config(hf_config)
             if model is None:
                 logger.error(
                     f"Failed to initialize model information with configuration: {hf_config}"
                 )
         else:
-            with open(Envs.config_path()) as f:
-                config: dict = json.load(f)
             model = ModelInfo.find_by_model_name(config.get("model", {}).get("name"))
 
         return model
@@ -124,12 +135,18 @@ class ConfigManager:
         tp_size = scheduler_config.get("tp_size")
         if tp_size is None:
             tp_size = internal_config.tp_size
+        pp_size = scheduler_config.get("pp_size")
+        if pp_size is None:
+            pp_size = internal_config.pp_size
         ep_size = scheduler_config.get("ep_size")
         if ep_size is None:
             ep_size = internal_config.ep_size
         dp_size = scheduler_config.get("dp_size")
         if dp_size is None:
             dp_size = internal_config.dp_size
+        moe_tp_size = scheduler_config.get("moe_tp_size")
+        if moe_tp_size is None:
+            moe_tp_size = internal_config.moe_tp_size
         dtype = scheduler_config.get("data_type")
         if dtype is not None:
             dtype = DataType(dtype.upper())
@@ -142,19 +159,24 @@ class ConfigManager:
         else:
             kv_cache_dtype = dtype
 
+        predictor_backend_name = scheduler_config.get("backend_name", backend)
+
         sched_config = SchedulerConfig(
             model=model,
             max_prefill_tokens=internal_config.max_prefill_tokens,
             chunked_prefill_size=internal_config.chunked_prefill_size,
             mem_fraction_static=internal_config.mem_fraction_static,
             tp_size=tp_size,
+            pp_size=pp_size,
             ep_size=ep_size,
             dp_size=dp_size,
+            moe_tp_size=moe_tp_size,
+            max_running_requests=internal_config.max_running_requests,
             # TODO: initialize with the runtime data type.
             data_type=dtype,
             kv_cache_data_type=kv_cache_dtype,
             page_size=internal_config.page_size,
-            backend_name=backend,
+            backend_name=predictor_backend_name,
             backend_version=scheduler_config.get("backend_version"),
         )
         return sched_config
@@ -165,11 +187,18 @@ class ConfigManager:
             return SchedulerConfig(
                 model=None,
                 tp_size=server_args.get("tp_size", 1),
+                pp_size=server_args.get("pp_size", 1),
                 ep_size=server_args.get("ep_size", 1),
                 dp_size=server_args.get("dp_size", 1),
+                moe_tp_size=server_args.get(
+                    "moe_tp_size", server_args.get("tp_size", 1)
+                ),
                 max_prefill_tokens=server_args.get("max_prefill_tokens"),
                 chunked_prefill_size=server_args.get("chunked_prefill_size"),
                 mem_fraction_static=server_args.get("mem_fraction_static"),
+                max_running_requests=server_args.get(
+                    "max_running_requests", (1 << 31) - 1
+                ),
                 page_size=server_args.get("page_size"),
                 backend_name="sglang",
             )

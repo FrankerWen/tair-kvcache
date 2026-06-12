@@ -5,6 +5,7 @@ import numpy as np
 import os
 import re
 import sys
+import inspect
 from typing import Optional
 
 from aiconfigurator.sdk import models
@@ -16,11 +17,22 @@ from aiconfigurator.sdk.common import (
     KVCacheQuantMode,
     MoEQuantMode,
     DatabaseMode,
-    SupportedModels,
 )
+try:
+    from aiconfigurator.sdk.common import SupportedModels
+except ImportError:
+    SupportedModels = {}
 from aiconfigurator.sdk.config import RuntimeConfig, ModelConfig
 from aiconfigurator.sdk.inference_session import InferenceSession
-from aiconfigurator.sdk.perf_database import get_database, get_system_config_path
+from aiconfigurator.sdk.perf_database import get_database
+try:
+    from aiconfigurator.sdk.perf_database import get_system_config_path
+except ImportError:
+    from aiconfigurator.sdk.perf_database import get_systems_paths
+
+    def get_system_config_path():
+        paths = get_systems_paths()
+        return paths[0] if paths else None
 
 from hisim.simulation.types import (
     SchedulerConfig,
@@ -33,16 +45,23 @@ from hisim.time_predictor import (
 from hisim.utils import get_logger
 
 
+def _enum_member(enum_cls, *names: str):
+    for name in names:
+        if hasattr(enum_cls, name):
+            return getattr(enum_cls, name)
+    raise AttributeError(f"{enum_cls.__name__} has none of: {names}")
+
+
 # Map the common data types to AIConfigurator data types.
 MAP_DTYPE_TO_GEMMQuantMode = {
-    DataType.FP16: GEMMQuantMode.float16,
-    DataType.BF16: GEMMQuantMode.float16,
+    DataType.FP16: _enum_member(GEMMQuantMode, "float16", "bfloat16"),
+    DataType.BF16: _enum_member(GEMMQuantMode, "bfloat16", "float16"),
     DataType.FP8: GEMMQuantMode.fp8_block,
     DataType.INT8: GEMMQuantMode.int8_wo,
     DataType.FP4: GEMMQuantMode.nvfp4,
     DataType.INT4: GEMMQuantMode.int4_wo,
-    DataType.FP16_TENSOR: GEMMQuantMode.float16,
-    DataType.BF16_TENSOR: GEMMQuantMode.float16,
+    DataType.FP16_TENSOR: _enum_member(GEMMQuantMode, "float16", "bfloat16"),
+    DataType.BF16_TENSOR: _enum_member(GEMMQuantMode, "bfloat16", "float16"),
     DataType.FP8_TENSOR: GEMMQuantMode.fp8,
     DataType.INT8_TENSOR: GEMMQuantMode.int8_wo,
     DataType.FP4_TENSOR: GEMMQuantMode.nvfp4,
@@ -50,21 +69,21 @@ MAP_DTYPE_TO_GEMMQuantMode = {
 }
 
 MAP_DTYPE_TO_KVCacheQuantMode = {
-    DataType.FP16: KVCacheQuantMode.float16,
-    DataType.BF16: KVCacheQuantMode.float16,
+    DataType.FP16: _enum_member(KVCacheQuantMode, "float16", "bfloat16"),
+    DataType.BF16: _enum_member(KVCacheQuantMode, "bfloat16", "float16"),
     DataType.FP8: KVCacheQuantMode.fp8,
     DataType.INT8: KVCacheQuantMode.int8,
 }
 
 MAP_DTYPE_TO_FMHAQuantMode = {
-    DataType.FP16: FMHAQuantMode.float16,
-    DataType.BF16: FMHAQuantMode.float16,
+    DataType.FP16: _enum_member(FMHAQuantMode, "float16", "bfloat16"),
+    DataType.BF16: _enum_member(FMHAQuantMode, "bfloat16", "float16"),
     DataType.FP8: FMHAQuantMode.fp8,
 }
 
 MAP_DTYPE_TO_MoEQuantMode = {
-    DataType.FP16: MoEQuantMode.float16,
-    DataType.BF16: MoEQuantMode.float16,
+    DataType.FP16: _enum_member(MoEQuantMode, "float16", "bfloat16"),
+    DataType.BF16: _enum_member(MoEQuantMode, "bfloat16", "float16"),
     DataType.FP8: MoEQuantMode.fp8,
     DataType.INT8: MoEQuantMode.fp8,
     DataType.FP4: MoEQuantMode.nvfp4,
@@ -80,6 +99,35 @@ MAP_DTYPE_TO_CommQunatMode = {
 
 
 logger = get_logger("hisim")
+
+
+def _get_database_compat(
+    *,
+    system: str,
+    backend: str,
+    version: str,
+    systems_path: Optional[str],
+    database_mode: DatabaseMode | str,
+):
+    kwargs = {
+        "system": system,
+        "backend": backend,
+        "version": version,
+    }
+    signature = inspect.signature(get_database)
+    parameters = signature.parameters
+
+    if "systems_paths" in parameters:
+        kwargs["systems_paths"] = systems_path
+    elif "systems_dir" in parameters:
+        kwargs["systems_dir"] = systems_path
+
+    if "database_mode" in parameters:
+        kwargs["database_mode"] = (
+            database_mode.name if isinstance(database_mode, DatabaseMode) else database_mode
+        )
+
+    return get_database(**kwargs)
 
 
 # XGBoost
@@ -268,20 +316,22 @@ def get_perf_model(sched_config: SchedulerConfig, model: ModelInfo) -> models.Ba
     model_config = ModelConfig(
         pp_size=sched_config.pp_size,
         tp_size=sched_config.tp_size,
-        moe_tp_size=sched_config.tp_size,  # FIXME
+        moe_tp_size=sched_config.moe_tp_size,
         moe_ep_size=sched_config.ep_size,
-        attention_dp_size=sched_config.dp_size,  # FIXME
+        attention_dp_size=sched_config.dp_size,
         gemm_quant_mode=MAP_DTYPE_TO_GEMMQuantMode.get(
-            sched_config.data_type, GEMMQuantMode.float16
+            sched_config.data_type, _enum_member(GEMMQuantMode, "float16", "bfloat16")
         ),
         moe_quant_mode=MAP_DTYPE_TO_MoEQuantMode.get(
-            sched_config.data_type, MoEQuantMode.float16
+            sched_config.data_type, _enum_member(MoEQuantMode, "float16", "bfloat16")
         ),
         kvcache_quant_mode=MAP_DTYPE_TO_KVCacheQuantMode.get(
-            sched_config.kv_cache_data_type, KVCacheQuantMode.float16
+            sched_config.kv_cache_data_type,
+            _enum_member(KVCacheQuantMode, "float16", "bfloat16"),
         ),
         fmha_quant_mode=MAP_DTYPE_TO_FMHAQuantMode.get(
-            sched_config.kv_cache_data_type, FMHAQuantMode.float16
+            sched_config.kv_cache_data_type,
+            _enum_member(FMHAQuantMode, "float16", "bfloat16"),
         ),
         comm_quant_mode=MAP_DTYPE_TO_CommQunatMode.get(
             sched_config.data_type, CommQuantMode.half
@@ -352,11 +402,16 @@ def get_perf_model(sched_config: SchedulerConfig, model: ModelInfo) -> models.Ba
         )
     else:
         raise ValueError(f"Unsupported model type: {model.model_type}")
-    return models.get_model(
-        model_name=model.name,
-        model_config=model_config,
-        backend_name=sched_config.backend_name,
-    )
+    get_model_kwargs = {
+        "model_config": model_config,
+        "backend_name": sched_config.backend_name,
+    }
+    get_model_signature = inspect.signature(models.get_model)
+    if "model_path" in get_model_signature.parameters:
+        get_model_kwargs["model_path"] = model.model_path or model.name
+    else:
+        get_model_kwargs["model_name"] = model.name
+    return models.get_model(**get_model_kwargs)
 
 
 class AIConfiguratorTimePredictor(InferTimePredictor):
@@ -379,13 +434,14 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
         if isinstance(database_mode, str):
             database_mode = self._get_database_mode(database_mode)
 
-        database = get_database(
+        database = _get_database_compat(
             system=hw.name,
             backend=config.backend_name,
             version=config.backend_version,
-            systems_dir=database_path
+            systems_path=database_path
             if database_path is not None
             else get_system_config_path(),
+            database_mode=database_mode,
         )
 
         if database is None:
@@ -395,15 +451,16 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
 
         # --- Replace the original function to support more flexible request input. --- #
 
-        db_nearest_1d_point_helper = database._nearest_1d_point_helper
+        if hasattr(database, "_nearest_1d_point_helper"):
+            db_nearest_1d_point_helper = database._nearest_1d_point_helper
 
-        def wrapped_nearest_1d_point_helper(
-            x: int, values: list[int], inner_only: bool = False
-        ):
-            # Disable the inner_only by default
-            return db_nearest_1d_point_helper(x, values, inner_only)
+            def wrapped_nearest_1d_point_helper(
+                x: int, values: list[int], inner_only: bool = False
+            ):
+                # Disable the inner_only by default for legacy AIC databases.
+                return db_nearest_1d_point_helper(x, values, inner_only)
 
-        database._nearest_1d_point_helper = wrapped_nearest_1d_point_helper
+            database._nearest_1d_point_helper = wrapped_nearest_1d_point_helper
 
         # --- End --- #
 
