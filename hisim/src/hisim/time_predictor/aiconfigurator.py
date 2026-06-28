@@ -16,11 +16,19 @@ from aiconfigurator.sdk.common import (
     KVCacheQuantMode,
     MoEQuantMode,
     DatabaseMode,
-    SupportedModels,
 )
+try:
+    from aiconfigurator.sdk.common import SupportedModels
+except ImportError:
+    SupportedModels = {}
 from aiconfigurator.sdk.config import RuntimeConfig, ModelConfig
 from aiconfigurator.sdk.inference_session import InferenceSession
-from aiconfigurator.sdk.perf_database import get_database, get_system_config_path
+from aiconfigurator.sdk.perf_database import get_database
+try:
+    from aiconfigurator.sdk.perf_database import get_system_config_path
+except ImportError:
+    def get_system_config_path():
+        return None
 
 from hisim.simulation.types import (
     SchedulerConfig,

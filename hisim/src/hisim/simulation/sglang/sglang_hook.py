@@ -41,6 +41,15 @@ from hisim.simulation.sglang.version import VersionDispatcher
 
 logger = get_logger("hisim")
 
+
+def _env_flag(name: str, default: str = "0") -> bool:
+    return os.getenv(name, default).lower() not in ("0", "false", "no", "off")
+
+
+def _replay_overlap_enabled() -> bool:
+    return _env_flag("HISIM_SGLANG_REPLAY_ENABLE_OVERLAP", "0")
+
+
 class C_EngineHook(BaseHook):
     HOOK_CLASS_NAME = "Engine"
     HOOK_MODULE_NAME = "sglang.srt.entrypoints.engine"
@@ -593,20 +602,23 @@ class C_SchedulerHook(BaseHook):
         original_run_batch = target.run_batch
         original_process_batch_result = target.process_batch_result
         original_event_loop_normal = target.event_loop_normal
+        original_event_loop_overlap = target.event_loop_overlap
 
         def override_event_loop_overlap(self, *args, **kwargs):
-            # To reduce the complexity of the simulation, the overlapping schedule is not needed.
+            if _replay_overlap_enabled():
+                return original_event_loop_overlap(self, *args, **kwargs)
+            # Keep the legacy simplified simulation path for explicit serial replay.
             return original_event_loop_normal(self, *args, **kwargs)
 
         def wrapped_init(self, *args, **kwargs):
-            # Disable overlap schedule
             server_args = get_obj_from_args(
                 "sglang.srt.server_args.ServerArgs", *args, **kwargs
             )
+            if not _replay_overlap_enabled():
+                setattr(server_args, "disable_overlap_schedule", True)
             C_SchedulerHook.OVERLAP_SCHEDULE = not getattr(
                 server_args, "disable_overlap_schedule", False
             )
-            setattr(server_args, "disable_overlap_schedule", True)
             logger.debug(
                 f"Overlap schedule simulation mode: {C_SchedulerHook.OVERLAP_SCHEDULE}."
             )
@@ -675,15 +687,17 @@ class C_SchedulerHook(BaseHook):
                                 "Failed to extract the simulation parameters required for simulation from the request. Ignore this warning if the request is a warm-up request."
                             )
                             continue
-                        if sim_params.get("queue_start"):
+                        if sim_params.get("queue_start") is not None:
                             logger.debug(
                                 "Add request to waiting queue with custom queue start timestamp."
                             )
 
+                        enqueue_time = sim_params.get("queue_start")
+                        if enqueue_time is None:
+                            enqueue_time = sim_params["created_time"]
                         C_SchedulerHook.FUTURE_QUEUE.append(
                             (
-                                sim_params.get("queue_start")
-                                or sim_params["created_time"],
+                                enqueue_time,
                                 time.time_ns(),  # The request is not comparable, so add the salt to avoid comparison.
                                 req,
                             )
@@ -723,7 +737,10 @@ class C_SchedulerHook(BaseHook):
                     for req in gen_requests:
                         if req.sampling_params.custom_params and "simulation" in req.sampling_params.custom_params:
                             sim_params = req.sampling_params.custom_params["simulation"]
-                            heapq.heappush(C_SchedulerHook.FUTURE_QUEUE, (sim_params["created_time"], time.time_ns(), req))
+                            enqueue_time = sim_params.get("queue_start")
+                            if enqueue_time is None:
+                                enqueue_time = sim_params["created_time"]
+                            heapq.heappush(C_SchedulerHook.FUTURE_QUEUE, (enqueue_time, time.time_ns(), req))
                         else:
                             recv_reqs.append(req)
                             
@@ -845,6 +862,8 @@ class C_SchedulerHook(BaseHook):
             if ret.__class__.__name__ == "GenerationBatchResult":
                 hisim_batch = HisimScheduleBatch(reqs=[])
                 C_SchedulerHook.HISIM_BATCH_META = {}
+                batch_meta = {}
+                forward_latency = 0
                 mode = "UNKNOWN"
                 if batch.forward_mode.is_extend():
                     mode = "EXTEND"
@@ -876,7 +895,7 @@ class C_SchedulerHook(BaseHook):
                     )
                     predicted_latency = float(predicted_latency)
                     batch_index = StateManager.get_iteration() - 1
-                    C_SchedulerHook.HISIM_BATCH_META = {
+                    batch_meta = {
                         "batch_index": batch_index,
                         "rank": {
                             "tp": int(getattr(self, "tp_rank", 0) or 0),
@@ -894,8 +913,8 @@ class C_SchedulerHook(BaseHook):
                         ],
                         "request_info": hisim_batch.request_info(),
                     }
+                    C_SchedulerHook.HISIM_BATCH_META = batch_meta
 
-                    forward_latency = 0
                     if C_SchedulerHook.SIM_MODE == MockSimulationMode.BLOCKING:
                         now = time.time()
                         time.sleep(abs(predicted_latency))
@@ -909,6 +928,12 @@ class C_SchedulerHook(BaseHook):
                     StateManager.set_current_inference_dur(forward_latency)
 
                 C_SchedulerHook.HISIM_BATCH = hisim_batch
+                try:
+                    ret.hisim_batch_meta = dict(batch_meta)
+                    ret.hisim_batch_request_info = hisim_batch.request_info()
+                    ret.hisim_forward_latency = forward_latency
+                except Exception:
+                    pass
 
             return ret
 
@@ -916,10 +941,17 @@ class C_SchedulerHook(BaseHook):
             batch = get_obj_from_args(
                 "sglang.srt.managers.schedule_batch.ScheduleBatch", *args, **kwargs
             )
+            result = get_obj_from_args(
+                "sglang.srt.managers.utils.GenerationBatchResult", *args, **kwargs
+            )
             if batch is not None and len(batch.reqs) > 0:
                 hicache_l2_load_dur = StateManager.pop_hicache_l2_load_dur()
                 hicache_l2_backup_dur = StateManager.pop_hicache_l2_backup_dur()
-                current_inference_dur = StateManager.get_current_inference_dur()
+                current_inference_dur = (
+                    getattr(result, "hisim_forward_latency")
+                    if result is not None and hasattr(result, "hisim_forward_latency")
+                    else StateManager.get_current_inference_dur()
+                )
 
                 if C_SchedulerHook.OVERLAP_SCHEDULE:
                     StateManager.step_global_clock(
@@ -951,14 +983,25 @@ class C_SchedulerHook(BaseHook):
                         req_stats.last_event_time = request_response_time
                         sim_finish_times[req.rid] = request_response_time
 
+                batch_meta = (
+                    getattr(result, "hisim_batch_meta")
+                    if result is not None and hasattr(result, "hisim_batch_meta")
+                    else C_SchedulerHook.HISIM_BATCH_META
+                )
+                batch_request_info = (
+                    getattr(result, "hisim_batch_request_info")
+                    if result is not None and hasattr(result, "hisim_batch_request_info")
+                    else (
+                        C_SchedulerHook.HISIM_BATCH.request_info()
+                        if C_SchedulerHook.HISIM_BATCH is not None
+                        else []
+                    )
+                )
+
                 C_SchedulerHook.ITERATION_STATS.append(
                     {
-                        **C_SchedulerHook.HISIM_BATCH_META,
-                        "requests": (
-                            C_SchedulerHook.HISIM_BATCH.request_info()
-                            if C_SchedulerHook.HISIM_BATCH is not None
-                            else []
-                        ),
+                        **batch_meta,
+                        "requests": batch_request_info,
                         "forward_latency": current_inference_dur,
                         "l2_load_latency": hicache_l2_load_dur,
                         "l2_backup_latency": hicache_l2_backup_dur,

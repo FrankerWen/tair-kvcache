@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+PYTHON="${PYTHON:-${SCRIPT_DIR}/.venv-hisim/bin/python}"
+HISIM_ROOT="${HISIM_ROOT:-/workspace/hisim_align/tair-kvcache/hisim}"
+SGLANG_ROOT="${SGLANG_ROOT:-/workspace/hisim_align/sglang}"
+MODEL_SRC="${MODEL_SRC:-/workspace/models/DeepSeek-V4-Flash-FP8}"
+COMPARE_ROOT="${COMPARE_ROOT:-/workspace/hisim_align/hisim_sglang_compare}"
+RUN_ROOT="${RUN_ROOT:-${COMPARE_ROOT}/$(date +%Y%m%d_%H%M%S)}"
+RAW_DIR="${RAW_DIR:-${RUN_ROOT}/raw_sglang}"
+
+HOST="${HOST:-127.0.0.1}"
+RAW_PORT="${RAW_PORT:-${PORT:-30000}}"
+TP_SIZE="${TP_SIZE:-1}"
+NUM_LAYERS="${NUM_LAYERS:-1}"
+MAX_POSITION_EMBEDDINGS="${MAX_POSITION_EMBEDDINGS:-2048}"
+MODEL_CACHE_ROOT="${MODEL_CACHE_ROOT:-${SCRIPT_DIR}/model_cache}"
+MODEL_SRC_NAME="$(basename "${MODEL_SRC}")"
+MODEL_DIR="${MODEL_DIR:-${MODEL_CACHE_ROOT}/${MODEL_SRC_NAME}_layers${NUM_LAYERS}_maxpos${MAX_POSITION_EMBEDDINGS}}"
+
+WORKLOAD_MODE="${WORKLOAD_MODE:-direct}"
+DIRECT_PROMPT="${DIRECT_PROMPT:-The capital of France is}"
+RANDOM_OUTPUT_LEN="${RANDOM_OUTPUT_LEN:-2}"
+BATCH_SIZE="${BATCH_SIZE:-}"
+NUM_PROMPTS="${NUM_PROMPTS:-1}"
+GENERATE_BATCH_SIZE="${GENERATE_BATCH_SIZE:-${BATCH_SIZE:-${NUM_PROMPTS}}}"
+GENERATE_INPUT_LEN="${GENERATE_INPUT_LEN:-${RANDOM_INPUT_LEN:-16}}"
+GENERATE_OUTPUT_LEN="${GENERATE_OUTPUT_LEN:-${RANDOM_OUTPUT_LEN}}"
+GENERATE_SHARED_PREFIX_LEN="${GENERATE_SHARED_PREFIX_LEN:-${PREFIX_LEN:-0}}"
+GENERATE_TOKEN_BASE="${GENERATE_TOKEN_BASE:-1000}"
+GENERATE_REQUEST_ID_PREFIX="${GENERATE_REQUEST_ID_PREFIX:-generate_batch}"
+
+LOAD_FORMAT="${LOAD_FORMAT:-dummy}"
+MEM_FRACTION_STATIC="${MEM_FRACTION_STATIC:-0.70}"
+MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-1024}"
+CHUNKED_PREFILL_SIZE="${CHUNKED_PREFILL_SIZE:-128}"
+CACHE_ROOT="${HISIM_SGLANG_CACHE_ROOT:-/tmp/hisim_sglang_cache}"
+SERVER_READY_TIMEOUT="${SERVER_READY_TIMEOUT:-180}"
+CLIENT_TIMEOUT="${CLIENT_TIMEOUT:-120}"
+RAW_SGLANG_WARMUP_REQUESTS="${RAW_SGLANG_WARMUP_REQUESTS:-1}"
+RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP="${RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP:-1}"
+RAW_SGLANG_STREAM="${RAW_SGLANG_STREAM:-1}"
+DISABLE_OVERLAP_SCHEDULE="${DISABLE_OVERLAP_SCHEDULE:-1}"
+DISABLE_CUDA_GRAPH="${DISABLE_CUDA_GRAPH:-1}"
+FORCE_PREPARE_MODEL="${FORCE_PREPARE_MODEL:-0}"
+
+model_ready() {
+  [[ -f "${MODEL_DIR}/config.json" ]] \
+    && [[ -f "${MODEL_DIR}/tokenizer.json" ]] \
+    && [[ -f "${MODEL_DIR}/tokenizer_config.json" ]] \
+    && [[ -f "${MODEL_DIR}/modeling_deepseek.py" ]]
+}
+
+mkdir -p "${RAW_DIR}"
+mkdir -p "${CACHE_ROOT}"
+
+export PYTHONPATH="${HISIM_ROOT}/src:${SGLANG_ROOT}/python:${PYTHONPATH:-}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${CACHE_ROOT}/xdg}"
+export HF_HOME="${HF_HOME:-${CACHE_ROOT}/hf}"
+export HF_HUB_CACHE="${HF_HUB_CACHE:-${HF_HOME}/hub}"
+export HF_MODULES_CACHE="${HF_MODULES_CACHE:-${HF_HOME}/modules}"
+export TORCH_HOME="${TORCH_HOME:-${CACHE_ROOT}/torch}"
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-${CACHE_ROOT}/triton}"
+export FLASHINFER_WORKSPACE_BASE="${FLASHINFER_WORKSPACE_BASE:-${CACHE_ROOT}/flashinfer}"
+export FLASHINFER_CUBIN_DIR="${FLASHINFER_CUBIN_DIR:-${FLASHINFER_WORKSPACE_BASE}/.cache/flashinfer/cubins}"
+export FLASHINFER_DISABLE_VERSION_CHECK="${FLASHINFER_DISABLE_VERSION_CHECK:-1}"
+export RAW_SGLANG_WARMUP_REQUESTS
+export RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP
+export RAW_SGLANG_STREAM
+export DISABLE_OVERLAP_SCHEDULE
+export DISABLE_CUDA_GRAPH
+
+# Hard-disable HiSim/SGLang trace sink env for this raw baseline.
+unset SGLANG_HISIM_TRACE_DIR
+unset SGLANG_HISIM_TRACE_SOURCE
+unset SGLANG_HISIM_TRACE_BUFFER_SIZE
+unset SGLANG_HISIM_TRACE_SYNC_CUDA
+unset SGLANG_HISIM_TRACE_WARMUP_INDEX_PUT
+unset SGLANG_HISIM_TRACE_WARMUP_PREFILL_WRITE
+unset SGLANG_HISIM_TRACE_MICRO
+
+"${PYTHON}" - "${RAW_DIR}" <<'PY'
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+out_dir = Path(sys.argv[1])
+out_dir.mkdir(parents=True, exist_ok=True)
+row = {
+    "schema": "hisim_sglang_raw.v1",
+    "source": "raw_sglang",
+    "event": "raw_collect_config",
+    "phase": "instant",
+    "ts": time.time(),
+    "collector": "client_only",
+    "server_entrypoint": "python -m sglang.launch_server",
+    "warmup_request_count": int(os.environ.get("RAW_SGLANG_WARMUP_REQUESTS", "0") or 0),
+    "flush_cache_after_warmup": os.environ.get("RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP", "1") == "1",
+    "stream": os.environ.get("RAW_SGLANG_STREAM", "1") == "1",
+    "disable_overlap_schedule": os.environ.get("DISABLE_OVERLAP_SCHEDULE", "0") == "1",
+    "disable_cuda_graph": os.environ.get("DISABLE_CUDA_GRAPH", "1") == "1",
+}
+with (out_dir / "raw_events.jsonl").open("a", encoding="utf-8") as f:
+    f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+PY
+
+if [[ "${FORCE_PREPARE_MODEL}" == "1" || ! model_ready ]]; then
+  if [[ ! -d "${MODEL_SRC}" ]]; then
+    echo "Model cache is missing/incomplete and MODEL_SRC does not exist: ${MODEL_SRC}" >&2
+    exit 1
+  fi
+  echo "Preparing shallow DeepSeek model config at ${MODEL_DIR}"
+  "${PYTHON}" "${SCRIPT_DIR}/prepare_deepseek_min_config.py" \
+    --source "${MODEL_SRC}" \
+    --dest "${MODEL_DIR}" \
+    --num-hidden-layers "${NUM_LAYERS}" \
+    --max-position-embeddings "${MAX_POSITION_EMBEDDINGS}"
+else
+  echo "Reusing shallow DeepSeek model config at ${MODEL_DIR}"
+fi
+
+SERVER_LOG="${RAW_DIR}/server.log"
+CLIENT_STDOUT="${RAW_DIR}/client.stdout.log"
+CLIENT_STDERR="${RAW_DIR}/client.stderr.log"
+
+echo "Launching raw SGLang server without HiSim trace"
+echo "Raw collect overlap: DISABLE_OVERLAP_SCHEDULE=${DISABLE_OVERLAP_SCHEDULE}, DISABLE_CUDA_GRAPH=${DISABLE_CUDA_GRAPH}"
+echo "Raw collect warmup requests: RAW_SGLANG_WARMUP_REQUESTS=${RAW_SGLANG_WARMUP_REQUESTS}"
+echo "Raw collect flush after warmup: RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP=${RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP}"
+echo "Raw collect streaming: RAW_SGLANG_STREAM=${RAW_SGLANG_STREAM}"
+SERVER_ARGS=(
+  --model-path "${MODEL_DIR}"
+  --host "${HOST}"
+  --port "${RAW_PORT}"
+  --tp-size "${TP_SIZE}"
+  --load-format "${LOAD_FORMAT}"
+  --trust-remote-code
+  --skip-server-warmup
+  --mem-fraction-static "${MEM_FRACTION_STATIC}"
+  --max-total-tokens "${MAX_TOTAL_TOKENS}"
+  --chunked-prefill-size "${CHUNKED_PREFILL_SIZE}"
+)
+
+if [[ "${DISABLE_OVERLAP_SCHEDULE}" == "1" ]]; then
+  SERVER_ARGS+=(--disable-overlap-schedule)
+fi
+
+if [[ "${DISABLE_CUDA_GRAPH}" == "1" ]]; then
+  SERVER_ARGS+=(--disable-cuda-graph)
+fi
+
+"${PYTHON}" -m sglang.launch_server \
+  "${SERVER_ARGS[@]}" \
+  >"${SERVER_LOG}" 2>&1 &
+SERVER_PID=$!
+
+cleanup() {
+  if kill -0 "${SERVER_PID}" >/dev/null 2>&1; then
+    kill "${SERVER_PID}" >/dev/null 2>&1 || true
+    wait "${SERVER_PID}" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+echo "Waiting for raw server at http://${HOST}:${RAW_PORT}"
+for _ in $(seq 1 "${SERVER_READY_TIMEOUT}"); do
+  if ! kill -0 "${SERVER_PID}" >/dev/null 2>&1; then
+    echo "Raw SGLang server exited before becoming ready. Tail of ${SERVER_LOG}:" >&2
+    tail -n 120 "${SERVER_LOG}" >&2 || true
+    wait "${SERVER_PID}" || true
+    exit 1
+  fi
+  if curl -sS "http://${HOST}:${RAW_PORT}" -o /dev/null >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+
+if ! curl -sS "http://${HOST}:${RAW_PORT}" -o /dev/null >/dev/null; then
+  echo "Timed out waiting for raw SGLang server. Tail of ${SERVER_LOG}:" >&2
+  tail -n 120 "${SERVER_LOG}" >&2 || true
+  exit 1
+fi
+
+case "${WORKLOAD_MODE}" in
+  generate_batch|direct_batch|direct|generate)
+    RAW_CLIENT_ARGS=(
+      --host "${HOST}"
+      --port "${RAW_PORT}"
+      --out-dir "${RAW_DIR}"
+      --mode "${WORKLOAD_MODE}"
+      --model-dir "${MODEL_DIR}"
+      --direct-prompt "${DIRECT_PROMPT}"
+      --random-output-len "${RANDOM_OUTPUT_LEN}"
+      --generate-batch-size "${GENERATE_BATCH_SIZE}"
+      --generate-input-len "${GENERATE_INPUT_LEN}"
+      --generate-output-len "${GENERATE_OUTPUT_LEN}"
+      --generate-shared-prefix-len "${GENERATE_SHARED_PREFIX_LEN}"
+      --generate-token-base "${GENERATE_TOKEN_BASE}"
+      --generate-request-id-prefix "${GENERATE_REQUEST_ID_PREFIX}"
+      --warmup-requests "${RAW_SGLANG_WARMUP_REQUESTS}"
+      --timeout "${CLIENT_TIMEOUT}"
+    )
+    if [[ "${RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP}" == "1" ]]; then
+      RAW_CLIENT_ARGS+=(--flush-cache-after-warmup)
+    else
+      RAW_CLIENT_ARGS+=(--no-flush-cache-after-warmup)
+    fi
+    if [[ "${RAW_SGLANG_STREAM}" == "1" ]]; then
+      RAW_CLIENT_ARGS+=(--stream)
+    else
+      RAW_CLIENT_ARGS+=(--no-stream)
+    fi
+    "${PYTHON}" "${SCRIPT_DIR}/raw_sglang_client.py" \
+      "${RAW_CLIENT_ARGS[@]}" \
+      >"${CLIENT_STDOUT}" 2>"${CLIENT_STDERR}"
+    ;;
+
+  bench|bench_serving)
+    echo "Raw calibration for bench_serving is intentionally client-output only."
+    "${PYTHON}" -m sglang.bench_serving \
+      --backend sglang \
+      --host "${HOST}" \
+      --port "${RAW_PORT}" \
+      --model "${MODEL_DIR}" \
+      --tokenizer "${MODEL_DIR}" \
+      --dataset-name random \
+      --num-prompts "${NUM_PROMPTS}" \
+      --random-input-len "${GENERATE_INPUT_LEN}" \
+      --random-output-len "${GENERATE_OUTPUT_LEN}" \
+      --random-range-ratio "${RANDOM_RANGE_RATIO:-1.0}" \
+      --request-rate "${REQUEST_RATE:-1}" \
+      --warmup-requests "${BENCH_WARMUP_REQUESTS:-${RAW_SGLANG_WARMUP_REQUESTS}}" \
+      --extra-request-body '{"ignore_eos": true}' \
+      --output-file "${RAW_DIR}/client_metrics.jsonl" \
+      --disable-tqdm \
+      >"${CLIENT_STDOUT}" 2>"${CLIENT_STDERR}"
+    ;;
+
+  *)
+    echo "Unknown WORKLOAD_MODE=${WORKLOAD_MODE}. Expected direct, generate_batch, or bench_serving." >&2
+    exit 1
+    ;;
+esac
+
+echo "RUN_ROOT=${RUN_ROOT}"
+echo "Raw SGLang trace directory: ${RAW_DIR}"

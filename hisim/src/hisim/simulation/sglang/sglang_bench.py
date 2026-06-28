@@ -57,8 +57,20 @@ _MINIMAL_REPLAY_MAX_TOTAL_TOKENS = 1024
 _MINIMAL_REPLAY_CHUNKED_PREFILL_SIZE = 128
 
 
+def _env_flag(name: str, default: str = "0") -> bool:
+    return os.getenv(name, default).lower() not in ("0", "false", "no", "off")
+
+
 def _minimal_replay_enabled() -> bool:
-    return os.getenv("HISIM_SGLANG_MINIMAL_PROTOTYPE", "1") != "0"
+    return _env_flag("HISIM_SGLANG_MINIMAL_PROTOTYPE", "1")
+
+
+def _minimal_capacity_clamp_enabled() -> bool:
+    return _env_flag("HISIM_SGLANG_MINIMAL_CAPACITY_CLAMP", "0")
+
+
+def _replay_overlap_enabled() -> bool:
+    return _env_flag("HISIM_SGLANG_REPLAY_ENABLE_OVERLAP", "0")
 
 
 def _cuda_device_count() -> int:
@@ -136,15 +148,36 @@ class _EnvTraceReplayTimePredictor:
         request_info = batch.request_info() if hasattr(batch, "request_info") else []
         if self.index < len(self.batches):
             row = self.batches[self.index]
-            duration_s = float(row.get("duration_s") or self.fallback_s)
+            if row.get("replay_duration_s") is not None:
+                duration_s = float(row.get("replay_duration_s") or self.fallback_s)
+                duration_source = str(
+                    row.get("replay_duration_source") or "replay_duration_s"
+                )
+            elif row.get("duration_cuda_s") is not None:
+                duration_s = float(row.get("duration_cuda_s") or self.fallback_s)
+                duration_source = "cuda_event"
+            elif row.get("duration_cuda_ms") is not None:
+                duration_s = float(row.get("duration_cuda_ms") or 0.0) / 1000.0
+                duration_source = "cuda_event"
+            else:
+                duration_s = float(row.get("duration_s") or self.fallback_s)
+                duration_source = "host_wall"
             expected_request_info = row.get("request_info")
         else:
             duration_s = self.fallback_s
+            duration_source = "fallback"
             expected_request_info = None
         _write_compare_event(
             "trace_replay_predictor_child",
             batch_index=self.index,
             duration_s=duration_s,
+            duration_source=duration_source,
+            host_duration_s=(
+                row.get("host_duration_s") if self.index < len(self.batches) else None
+            ),
+            duration_cuda_s=(
+                row.get("duration_cuda_s") if self.index < len(self.batches) else None
+            ),
             request_info=request_info,
             expected_request_info=expected_request_info,
             matched=(
@@ -202,12 +235,30 @@ def _install_trace_replay_predictor_from_env() -> None:
     )
 
 
+def _install_compare_allocator_trace_from_env() -> None:
+    if os.getenv("HISIM_SGLANG_CMP_TRACE_ALLOCATORS", "1").lower() in (
+        "0",
+        "false",
+        "no",
+    ):
+        return
+    try:
+        from hisim_sglang_compare.trace_replay_predictor import (
+            patch_hisim_mock_allocators,
+        )
+
+        patch_hisim_mock_allocators()
+        _write_compare_event("hisim_allocator_trace_child_patched")
+    except Exception as exc:
+        _write_compare_event("hisim_allocator_trace_child_patch_failed", error=repr(exc))
+
+
 def _normalize_minimal_replay_args(server_args: ServerArgs) -> None:
     server_args.disable_cuda_graph = True
     if not _minimal_replay_enabled():
         return
 
-    server_args.disable_overlap_schedule = True
+    server_args.disable_overlap_schedule = not _replay_overlap_enabled()
 
     if getattr(server_args, "device", None) != "cuda":
         return
@@ -227,6 +278,15 @@ def _normalize_minimal_replay_args(server_args: ServerArgs) -> None:
             server_args.tp_size,
         )
         server_args.tp_size = 1
+
+    if not _minimal_capacity_clamp_enabled():
+        logger.info(
+            "Minimal replay mode preserves max_total_tokens=%s and chunked_prefill_size=%s. "
+            "Set HISIM_SGLANG_MINIMAL_CAPACITY_CLAMP=1 to use the legacy 1024/128 clamps.",
+            server_args.max_total_tokens,
+            server_args.chunked_prefill_size,
+        )
+        return
 
     if (
         server_args.max_total_tokens is None
@@ -253,6 +313,7 @@ def _normalize_minimal_replay_args(server_args: ServerArgs) -> None:
 
 def _run_hisim_scheduler_process(*args, **kwargs):
     _install_trace_replay_predictor_from_env()
+    _install_compare_allocator_trace_from_env()
 
     from sglang.srt.managers.scheduler import run_scheduler_process
 
