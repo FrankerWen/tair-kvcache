@@ -1,0 +1,1814 @@
+{
+  "rps": {
+    "a": {
+      "1": {
+        "baseline": "raw",
+        "mean_mape_percent": 407.42124831563,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 69336.97099862243,
+            "mape_percent": 1654.9880681637924,
+            "raw": 3950.851419244592
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 4865.841746330261,
+            "mape_percent": 95.76507951708547,
+            "raw": 114898.06635003285
+          },
+          "mean_itl_ms": {
+            "hisim": 26.497902410725754,
+            "mape_percent": 94.56890561819213,
+            "raw": 487.89250467610736
+          },
+          "mean_tpot_ms": {
+            "hisim": 26.497902410725754,
+            "mape_percent": 94.56890615158365,
+            "raw": 487.89255259237126
+          },
+          "mean_ttft_ms": {
+            "hisim": 1474.110237757365,
+            "mape_percent": 97.21528212749642,
+            "raw": 52935.71217080171
+          }
+        },
+        "prediction": "hisim"
+      },
+      "16": {
+        "baseline": "raw",
+        "mean_mape_percent": 810.1473063047919,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 147550.94165661727,
+            "mape_percent": 3661.0631637164206,
+            "raw": 3923.1178853911547
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 8566.006894906363,
+            "mape_percent": 97.37334714509832,
+            "raw": 326118.7285910683
+          },
+          "mean_itl_ms": {
+            "hisim": 15.906511883561809,
+            "mape_percent": 97.47696309916553,
+            "raw": 630.451020288324
+          },
+          "mean_tpot_ms": {
+            "hisim": 15.906511883561809,
+            "mape_percent": 97.47696331375796,
+            "raw": 630.4510739102258
+          },
+          "mean_ttft_ms": {
+            "hisim": 6529.9733738104505,
+            "mape_percent": 97.34609424951714,
+            "raw": 246051.44220446964
+          }
+        },
+        "prediction": "hisim"
+      },
+      "2": {
+        "baseline": "raw",
+        "mean_mape_percent": 499.874441267266,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 87193.27965791011,
+            "mape_percent": 2116.47234439136,
+            "raw": 3933.8762731936213
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 6534.054271380106,
+            "mape_percent": 96.38205127161477,
+            "raw": 180601.07430810411
+          },
+          "mean_itl_ms": {
+            "hisim": 29.756886263688404,
+            "mape_percent": 94.47306566120245,
+            "raw": 538.397680153414
+          },
+          "mean_tpot_ms": {
+            "hisim": 29.756886263688404,
+            "mape_percent": 94.47306620758027,
+            "raw": 538.3977333779604
+          },
+          "mean_ttft_ms": {
+            "hisim": 2725.1728296279907,
+            "mape_percent": 97.57167880457254,
+            "raw": 112224.56216910311
+          }
+        },
+        "prediction": "hisim"
+      },
+      "24": {
+        "baseline": "raw",
+        "mean_mape_percent": 791.402055206918,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 143802.5368883066,
+            "mape_percent": 3567.5336360013284,
+            "raw": 3920.960273593917
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 8770.567178726196,
+            "mape_percent": 97.3218772070676,
+            "raw": 327489.35940770997
+          },
+          "mean_itl_ms": {
+            "hisim": 16.211317510654528,
+            "mape_percent": 97.43081165798485,
+            "raw": 630.989843973027
+          },
+          "mean_tpot_ms": {
+            "hisim": 16.211317510654528,
+            "mape_percent": 97.43081186453716,
+            "raw": 630.9898947020519
+          },
+          "mean_ttft_ms": {
+            "hisim": 6695.518537362416,
+            "mape_percent": 97.29313930367192,
+            "raw": 247353.64278054936
+          }
+        },
+        "prediction": "hisim"
+      },
+      "32": {
+        "baseline": "raw",
+        "mean_mape_percent": 789.5642493646661,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 143500.01377898792,
+            "mape_percent": 3558.5134339980195,
+            "raw": 3922.358530802804
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 8875.620251893997,
+            "mape_percent": 97.2933082822436,
+            "raw": 327913.969428741
+          },
+          "mean_itl_ms": {
+            "hisim": 16.58982407922546,
+            "mape_percent": 97.36957629500975,
+            "raw": 630.6901830207972
+          },
+          "mean_tpot_ms": {
+            "hisim": 16.58982407922546,
+            "mape_percent": 97.36957650780255,
+            "raw": 630.6902340416034
+          },
+          "mean_ttft_ms": {
+            "hisim": 6752.1227697531385,
+            "mape_percent": 97.27535174025536,
+            "raw": 247816.3097054574
+          }
+        },
+        "prediction": "hisim"
+      },
+      "4": {
+        "baseline": "raw",
+        "mean_mape_percent": 813.1316030806134,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 148053.32309151208,
+            "mape_percent": 3674.6334268667815,
+            "raw": 3922.3232125723807
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 6473.500249783198,
+            "mape_percent": 97.95139061265826,
+            "raw": 315994.85435254994
+          },
+          "mean_itl_ms": {
+            "hisim": 15.910577882702153,
+            "mape_percent": 97.4770053817219,
+            "raw": 630.6227436014404
+          },
+          "mean_tpot_ms": {
+            "hisim": 15.910577882702153,
+            "mape_percent": 97.47700557785922,
+            "raw": 630.6227926259874
+          },
+          "mean_ttft_ms": {
+            "hisim": 4436.946280797323,
+            "mape_percent": 98.11918696404626,
+            "raw": 235905.7596890496
+          }
+        },
+        "prediction": "hisim"
+      },
+      "8": {
+        "baseline": "raw",
+        "mean_mape_percent": 643.6733780720884,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 114880.26393178859,
+            "mape_percent": 2828.2466881871687,
+            "raw": 3923.175748656243
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 7506.390882142385,
+            "mape_percent": 97.67390531306215,
+            "raw": 322703.5822872749
+          },
+          "mean_itl_ms": {
+            "hisim": 16.862995430578785,
+            "mape_percent": 97.32518580645733,
+            "raw": 630.4361428651023
+          },
+          "mean_tpot_ms": {
+            "hisim": 16.862995430578785,
+            "mape_percent": 97.3251859952794,
+            "raw": 630.4361873692266
+          },
+          "mean_ttft_ms": {
+            "hisim": 5347.9274670283,
+            "mape_percent": 97.79592505847458,
+            "raw": 242638.18649138315
+          }
+        },
+        "prediction": "hisim"
+      }
+    },
+    "b": {
+      "1": {
+        "baseline": "raw",
+        "mean_mape_percent": 411.7267285967612,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 70205.24197274282,
+            "mape_percent": 1676.537619388491,
+            "raw": 3951.801594660767
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 4870.05599339803,
+            "mape_percent": 95.76032722518298,
+            "raw": 114868.6762413689
+          },
+          "mean_itl_ms": {
+            "hisim": 26.5400152032574,
+            "mape_percent": 94.55969533690613,
+            "raw": 487.84060538558504
+          },
+          "mean_tpot_ms": {
+            "hisim": 26.5400152032574,
+            "mape_percent": 94.55969592771173,
+            "raw": 487.8406583640515
+          },
+          "mean_ttft_ms": {
+            "hisim": 1472.9340473810832,
+            "mape_percent": 97.21630510551394,
+            "raw": 52912.91262913437
+          }
+        },
+        "prediction": "hisim"
+      },
+      "16": {
+        "baseline": "raw",
+        "mean_mape_percent": 806.0944920635643,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 146705.5770127063,
+            "mape_percent": 3640.925109977033,
+            "raw": 3921.638971639477
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 8660.523186127344,
+            "mape_percent": 97.34587236968007,
+            "raw": 326303.94586877496
+          },
+          "mean_itl_ms": {
+            "hisim": 16.143771152322493,
+            "mape_percent": 97.43979890716773,
+            "raw": 630.5665284465285
+          },
+          "mean_tpot_ms": {
+            "hisim": 16.143771152322493,
+            "mape_percent": 97.4397991072982,
+            "raw": 630.566577737807
+          },
+          "mean_ttft_ms": {
+            "hisim": 6594.120478630066,
+            "mape_percent": 97.32187995664212,
+            "raw": 246221.99049607347
+          }
+        },
+        "prediction": "hisim"
+      },
+      "2": {
+        "baseline": "raw",
+        "mean_mape_percent": 503.1534188870225,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 87847.06543271337,
+            "mape_percent": 2132.789218644099,
+            "raw": 3934.4092446872373
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 6507.122623920441,
+            "mape_percent": 96.39632322063588,
+            "raw": 180568.98613056596
+          },
+          "mean_itl_ms": {
+            "hisim": 29.58858758211136,
+            "mape_percent": 94.50265803830051,
+            "raw": 538.2344374473684
+          },
+          "mean_tpot_ms": {
+            "hisim": 29.58858758211136,
+            "mape_percent": 94.50265866926043,
+            "raw": 538.2344992234758
+          },
+          "mean_ttft_ms": {
+            "hisim": 2719.7834134101868,
+            "mape_percent": 97.57623586281657,
+            "raw": 112213.20472918451
+          }
+        },
+        "prediction": "hisim"
+      },
+      "24": {
+        "baseline": "raw",
+        "mean_mape_percent": 806.729629825527,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 146863.8897463811,
+            "mape_percent": 3643.9854209159057,
+            "raw": 3922.661902632441
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 8624.640929698944,
+            "mape_percent": 97.36498630443423,
+            "raw": 327309.1500136242
+          },
+          "mean_itl_ms": {
+            "hisim": 15.873560697461167,
+            "mape_percent": 97.4821361095276,
+            "raw": 630.4376005997269
+          },
+          "mean_tpot_ms": {
+            "hisim": 15.873560697461167,
+            "mape_percent": 97.48213629184147,
+            "raw": 630.4376462485521
+          },
+          "mean_ttft_ms": {
+            "hisim": 6592.825160423915,
+            "mape_percent": 97.33346950592583,
+            "raw": 247243.5689400581
+          }
+        },
+        "prediction": "hisim"
+      },
+      "32": {
+        "baseline": "raw",
+        "mean_mape_percent": 809.9058032132574,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 147483.16408522963,
+            "mape_percent": 3659.871753357825,
+            "raw": 3922.5583679421243
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 8626.460015773773,
+            "mape_percent": 97.36915781183032,
+            "raw": 327897.2815079925
+          },
+          "mean_itl_ms": {
+            "hisim": 15.931686727950972,
+            "mape_percent": 97.47304072716283,
+            "raw": 630.4686782728957
+          },
+          "mean_tpot_ms": {
+            "hisim": 15.931686727950972,
+            "mape_percent": 97.4730409515755,
+            "raw": 630.4687342631826
+          },
+          "mean_ttft_ms": {
+            "hisim": 6587.204114596049,
+            "mape_percent": 97.34202321789348,
+            "raw": 247827.7522565683
+          }
+        },
+        "prediction": "hisim"
+      },
+      "4": {
+        "baseline": "raw",
+        "mean_mape_percent": 812.2071750873924,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 147795.82206433287,
+            "mape_percent": 3669.9610476426224,
+            "raw": 3920.3540884527283
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 6430.875168244044,
+            "mape_percent": 97.96623645680354,
+            "raw": 316205.64690311585
+          },
+          "mean_itl_ms": {
+            "hisim": 15.857093098262945,
+            "mape_percent": 97.48640099594579,
+            "raw": 630.8521396088553
+          },
+          "mean_tpot_ms": {
+            "hisim": 15.857093098262945,
+            "mape_percent": 97.48640117594617,
+            "raw": 630.8521847845735
+          },
+          "mean_ttft_ms": {
+            "hisim": 4401.1672516663875,
+            "mape_percent": 98.13578916564451,
+            "raw": 236087.41943547502
+          }
+        },
+        "prediction": "hisim"
+      },
+      "8": {
+        "baseline": "raw",
+        "mean_mape_percent": 800.1273133853327,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 145495.20226552492,
+            "mape_percent": 3610.231674200068,
+            "raw": 3921.4586861855178
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 7420.40870388349,
+            "mape_percent": 97.70210723750029,
+            "raw": 322922.3236601936
+          },
+          "mean_itl_ms": {
+            "hisim": 16.036851688598592,
+            "mape_percent": 97.45655304676627,
+            "raw": 630.5164598856467
+          },
+          "mean_tpot_ms": {
+            "hisim": 16.036851688598592,
+            "mape_percent": 97.45655322304067,
+            "raw": 630.5165035837914
+          },
+          "mean_ttft_ms": {
+            "hisim": 5367.691687742868,
+            "mape_percent": 97.7896792192884,
+            "raw": 242846.72770505204
+          }
+        },
+        "prediction": "hisim"
+      }
+    },
+    "c": {
+      "1": {
+        "baseline": "raw",
+        "mean_mape_percent": 270.95777803341326,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 1751.4259260721085,
+            "mape_percent": 1033.3237612538828,
+            "raw": 154.53888694033662
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 127.1270060857137,
+            "mape_percent": 84.5215530052417,
+            "raw": 821.316286632403
+          },
+          "mean_itl_ms": {
+            "hisim": 0.8913886611660321,
+            "mape_percent": 85.54458200168364,
+            "raw": 6.16646755749196
+          },
+          "mean_tpot_ms": {
+            "hisim": 0.8913886611660321,
+            "mape_percent": 85.54490152345932,
+            "raw": 6.166603863769421
+          },
+          "mean_ttft_ms": {
+            "hisim": 13.029257456461588,
+            "mape_percent": 65.85409238279873,
+            "raw": 38.15759593368663
+          }
+        },
+        "prediction": "hisim"
+      },
+      "16": {
+        "baseline": "raw",
+        "mean_mape_percent": 127.99488675689008,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 8041.21364098219,
+            "mape_percent": 355.0601723095468,
+            "raw": 1767.066012428856
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 217.8630854765574,
+            "mape_percent": 77.66556539720504,
+            "raw": 975.4582524748305
+          },
+          "mean_itl_ms": {
+            "hisim": 1.5166356478762548,
+            "mape_percent": 79.26490756434788,
+            "raw": 7.314342352622152
+          },
+          "mean_tpot_ms": {
+            "hisim": 1.5166699021741785,
+            "mape_percent": 79.26462813815775,
+            "raw": 7.314408983256248
+          },
+          "mean_ttft_ms": {
+            "hisim": 23.860108852386475,
+            "mape_percent": 48.71916037519294,
+            "raw": 46.52831160128699
+          }
+        },
+        "prediction": "hisim"
+      },
+      "2": {
+        "baseline": "raw",
+        "mean_mape_percent": 195.67242584291887,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 2219.797196345044,
+            "mape_percent": 669.67110837025,
+            "raw": 288.40853868678823
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 135.43686987559,
+            "mape_percent": 83.51113350290443,
+            "raw": 821.3837494496449
+          },
+          "mean_itl_ms": {
+            "hisim": 0.9459364830057835,
+            "mape_percent": 84.77186500006025,
+            "raw": 6.211768433951535
+          },
+          "mean_tpot_ms": {
+            "hisim": 0.9459634540314124,
+            "mape_percent": 84.7718280732645,
+            "raw": 6.211930483728133
+          },
+          "mean_ttft_ms": {
+            "hisim": 14.404296875,
+            "mape_percent": 55.63619426811521,
+            "raw": 32.468578016172
+          }
+        },
+        "prediction": "hisim"
+      },
+      "24": {
+        "baseline": "raw",
+        "mean_mape_percent": 62.20797740986349,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 6228.772104715841,
+            "mape_percent": 148.67962383322208,
+            "raw": 2504.7376253444836
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 586.4496256987254,
+            "mape_percent": 46.55027996463318,
+            "raw": 1097.1986856258202
+          },
+          "mean_itl_ms": {
+            "hisim": 4.216161429781039,
+            "mape_percent": 48.45055755533069,
+            "raw": 8.17886912027509
+          },
+          "mean_tpot_ms": {
+            "hisim": 4.216907052593086,
+            "mape_percent": 48.44177420758918,
+            "raw": 8.178921962077677
+          },
+          "mean_ttft_ms": {
+            "hisim": 47.41338690121968,
+            "mape_percent": 18.917651488542322,
+            "raw": 58.475596441955226
+          }
+        },
+        "prediction": "hisim"
+      },
+      "32": {
+        "baseline": "raw",
+        "mean_mape_percent": 35.74433379987268,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 5805.872810267103,
+            "mape_percent": 84.3379846249456,
+            "raw": 3149.5802788989704
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 1065.6938757578532,
+            "mape_percent": 21.41248831942265,
+            "raw": 1356.0600825350168
+          },
+          "mean_itl_ms": {
+            "hisim": 7.91077277722993,
+            "mape_percent": 21.412244994593205,
+            "raw": 10.06616460374224
+          },
+          "mean_tpot_ms": {
+            "hisim": 7.911555968260202,
+            "mape_percent": 21.40488041950938,
+            "raw": 10.066217865039114
+          },
+          "mean_ttft_ms": {
+            "hisim": 54.23565308252971,
+            "mape_percent": 30.15407064089255,
+            "raw": 77.65041367504939
+          }
+        },
+        "prediction": "hisim"
+      },
+      "4": {
+        "baseline": "raw",
+        "mean_mape_percent": 160.56936818087476,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 2999.158857113475,
+            "mape_percent": 520.6106279658757,
+            "raw": 483.25934522642166
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 145.78949670791627,
+            "mape_percent": 82.22617408313899,
+            "raw": 820.248253751682
+          },
+          "mean_itl_ms": {
+            "hisim": 1.01249979342956,
+            "mape_percent": 83.85138959349288,
+            "raw": 6.2698880457328485
+          },
+          "mean_tpot_ms": {
+            "hisim": 1.0125225463163432,
+            "mape_percent": 83.85140995155965,
+            "raw": 6.270036847050515
+          },
+          "mean_ttft_ms": {
+            "hisim": 16.21483564376831,
+            "mape_percent": 32.30723931030663,
+            "raw": 23.953574176266557
+          }
+        },
+        "prediction": "hisim"
+      },
+      "8": {
+        "baseline": "raw",
+        "mean_mape_percent": 150.30063743940028,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 5173.681876901706,
+            "mape_percent": 449.8342662110059,
+            "raw": 940.9529734394982
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 167.99741447766618,
+            "mape_percent": 80.95181155113708,
+            "raw": 881.9600610770674
+          },
+          "mean_itl_ms": {
+            "hisim": 1.1768329771726367,
+            "mape_percent": 82.25010373337223,
+            "raw": 6.6300836889128405
+          },
+          "mean_tpot_ms": {
+            "hisim": 1.1770470368042782,
+            "mape_percent": 82.24711841213345,
+            "raw": 6.630174549289777
+          },
+          "mean_ttft_ms": {
+            "hisim": 17.48047669728597,
+            "mape_percent": 56.21988728935266,
+            "raw": 39.92789331726575
+          }
+        },
+        "prediction": "hisim"
+      }
+    },
+    "d": {
+      "1": {
+        "baseline": "raw",
+        "mean_mape_percent": 163.68530521517692,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 846.4270064256257,
+            "mape_percent": 543.914770233577,
+            "raw": 131.45016166015083
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 953.663709195455,
+            "mape_percent": 85.48611606626162,
+            "raw": 6570.699569800248
+          },
+          "mean_itl_ms": {
+            "hisim": 0.9015032579501471,
+            "mape_percent": 85.88512725709046,
+            "raw": 6.386903193321443
+          },
+          "mean_tpot_ms": {
+            "hisim": 0.9015032579501471,
+            "mape_percent": 85.88514399899204,
+            "raw": 6.386910768949886
+          },
+          "mean_ttft_ms": {
+            "hisim": 30.524373054504395,
+            "mape_percent": 17.25536851996348,
+            "raw": 36.88985316451484
+          }
+        },
+        "prediction": "hisim"
+      },
+      "16": {
+        "baseline": "raw",
+        "mean_mape_percent": 48.90378442001351,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 1496.953881500902,
+            "mape_percent": 82.77956932293796,
+            "raw": 818.9940960283473
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 7254.000388193131,
+            "mape_percent": 41.262370390562225,
+            "raw": 12349.835082598534
+          },
+          "mean_itl_ms": {
+            "hisim": 7.033507520689939,
+            "mape_percent": 41.34319591090736,
+            "raw": 11.99094909774983
+          },
+          "mean_tpot_ms": {
+            "hisim": 7.033507520689939,
+            "mape_percent": 41.343224506716865,
+            "raw": 11.9909549434666
+          },
+          "mean_ttft_ms": {
+            "hisim": 51.68868700663249,
+            "mape_percent": 37.79056196894314,
+            "raw": 83.08817543220357
+          }
+        },
+        "prediction": "hisim"
+      },
+      "2": {
+        "baseline": "raw",
+        "mean_mape_percent": 164.65213697394813,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 1502.896723467431,
+            "mape_percent": 540.6519060501543,
+            "raw": 234.58866028095056
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 1019.3821919123332,
+            "mape_percent": 85.3437337025461,
+            "raw": 6955.265217099804
+          },
+          "mean_itl_ms": {
+            "hisim": 0.974456711639974,
+            "mape_percent": 85.60708420981065,
+            "raw": 6.770391252509054
+          },
+          "mean_tpot_ms": {
+            "hisim": 0.9744568675639014,
+            "mape_percent": 85.6070961961443,
+            "raw": 6.770397974193748
+          },
+          "mean_ttft_ms": {
+            "hisim": 21.554760138193764,
+            "mape_percent": 26.050864711085335,
+            "raw": 29.148089499600854
+          }
+        },
+        "prediction": "hisim"
+      },
+      "24": {
+        "baseline": "raw",
+        "mean_mape_percent": 42.931347026188476,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 1653.4379654823904,
+            "mape_percent": 79.96522801340137,
+            "raw": 918.7541303030298
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 7275.108866500855,
+            "mape_percent": 41.62801245574414,
+            "raw": 12463.356436141717
+          },
+          "mean_itl_ms": {
+            "hisim": 7.032453422636415,
+            "mape_percent": 41.961948977846056,
+            "raw": 12.116970330295944
+          },
+          "mean_tpot_ms": {
+            "hisim": 7.032453422636415,
+            "mape_percent": 41.961976134517975,
+            "raw": 12.116975999968444
+          },
+          "mean_ttft_ms": {
+            "hisim": 73.87656172116598,
+            "mape_percent": 9.139569549432833,
+            "raw": 67.68998817400036
+          }
+        },
+        "prediction": "hisim"
+      },
+      "32": {
+        "baseline": "raw",
+        "mean_mape_percent": 48.89983765502652,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 1772.9850906576096,
+            "mape_percent": 80.44042527526271,
+            "raw": 982.5875149390235
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 7164.502474276224,
+            "mape_percent": 42.81651724083533,
+            "raw": 12528.971878908487
+          },
+          "mean_itl_ms": {
+            "hisim": 6.941112793097272,
+            "mape_percent": 42.92474679950881,
+            "raw": 12.161335086354969
+          },
+          "mean_tpot_ms": {
+            "hisim": 6.941112793097272,
+            "mape_percent": 42.92477287948629,
+            "raw": 12.161340643360365
+          },
+          "mean_ttft_ms": {
+            "hisim": 56.80297414461772,
+            "mape_percent": 35.392726080039466,
+            "raw": 87.92040075083301
+          }
+        },
+        "prediction": "hisim"
+      },
+      "4": {
+        "baseline": "raw",
+        "mean_mape_percent": 61.953815555635416,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 1032.6754651778244,
+            "mape_percent": 155.3050265105529,
+            "raw": 404.4869305129562
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 4196.67801917394,
+            "mape_percent": 46.49996894551229,
+            "raw": 7844.253426506961
+          },
+          "mean_itl_ms": {
+            "hisim": 4.0698826635189285,
+            "mape_percent": 46.74951921758531,
+            "raw": 7.642903131990043
+          },
+          "mean_tpot_ms": {
+            "hisim": 4.069872062618997,
+            "mape_percent": 46.74970204522593,
+            "raw": 7.6429094651744
+          },
+          "mean_ttft_ms": {
+            "hisim": 29.25383448600769,
+            "mape_percent": 14.464861059300638,
+            "raw": 25.557043633549863
+          }
+        },
+        "prediction": "hisim"
+      },
+      "8": {
+        "baseline": "raw",
+        "mean_mape_percent": 44.95324810970812,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 1236.7564843924756,
+            "mape_percent": 93.62148554175282,
+            "raw": 638.7496103193463
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 6487.638013172149,
+            "mape_percent": 37.10751353916785,
+            "raw": 10315.442079416729
+          },
+          "mean_itl_ms": {
+            "hisim": 6.29683347840268,
+            "mape_percent": 37.25243484973659,
+            "raw": 10.035183776969625
+          },
+          "mean_tpot_ms": {
+            "hisim": 6.296849521211554,
+            "mape_percent": 37.25231265467481,
+            "raw": 10.035189801589842
+          },
+          "mean_ttft_ms": {
+            "hisim": 39.78547851244608,
+            "mape_percent": 19.53249396320855,
+            "raw": 49.44291239031979
+          }
+        },
+        "prediction": "hisim"
+      }
+    }
+  },
+  "single_batch": {
+    "a": {
+      "1": {
+        "baseline": "raw",
+        "mean_mape_percent": 0.24076320113814234,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 3753.6803459434864,
+            "mape_percent": 0.27634106129294084,
+            "raw": 3743.335971591829
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 4364.782957000002,
+            "mape_percent": 0.2638498948011719,
+            "raw": 4376.3298988342285
+          },
+          "mean_itl_ms": {
+            "hisim": 7.492430578125014,
+            "mape_percent": 0.04731593610957,
+            "raw": 7.488887141070028
+          },
+          "mean_tpot_ms": {
+            "hisim": 7.492430578125014,
+            "mape_percent": 0.04731593610957,
+            "raw": 7.488887141070028
+          },
+          "mean_ttft_ms": {
+            "hisim": 3405.751843,
+            "mape_percent": 0.568993177377459,
+            "raw": 3425.241231918335
+          }
+        },
+        "prediction": "hisim"
+      },
+      "16": {
+        "baseline": "raw",
+        "mean_mape_percent": 149.0923369173604,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 1924.7538090565956,
+            "mape_percent": 57.86779738387319,
+            "raw": 4568.367399619083
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 136196.11961100003,
+            "mape_percent": 137.3559683199377,
+            "raw": 57380.53295016289
+          },
+          "mean_itl_ms": {
+            "hisim": 837.9258297211917,
+            "mape_percent": 275.0119565661953,
+            "raw": 223.4397637327825
+          },
+          "mean_tpot_ms": {
+            "hisim": 837.9258297211916,
+            "mape_percent": 275.01195656619524,
+            "raw": 223.4397637327825
+          },
+          "mean_ttft_ms": {
+            "hisim": 28941.613406687502,
+            "mape_percent": 0.21400575060056262,
+            "raw": 29003.68295609951
+          }
+        },
+        "prediction": "hisim"
+      },
+      "2": {
+        "baseline": "raw",
+        "mean_mape_percent": 0.47952219548495745,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 4140.652132682412,
+            "mape_percent": 0.26148503773467974,
+            "raw": 4129.8531845244715
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 7913.729275000003,
+            "mape_percent": 0.2527359263839791,
+            "raw": 7933.780789375305
+          },
+          "mean_itl_ms": {
+            "hisim": 21.911556882812523,
+            "mape_percent": 0.7329903712823334,
+            "raw": 22.07335243074913
+          },
+          "mean_tpot_ms": {
+            "hisim": 21.911556882812523,
+            "mape_percent": 0.7329903712823334,
+            "raw": 22.07335243074913
+          },
+          "mean_ttft_ms": {
+            "hisim": 5109.049994,
+            "mape_percent": 0.4174092707414616,
+            "raw": 5130.465030670166
+          }
+        },
+        "prediction": "hisim"
+      },
+      "24": {
+        "baseline": "raw",
+        "mean_mape_percent": 0.5341144782236517,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 4595.810618278972,
+            "mape_percent": 0.2807959119334382,
+            "raw": 4582.9419047641095
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 85559.66132199996,
+            "mape_percent": 0.2782797643410153,
+            "raw": 85798.42096567154
+          },
+          "mean_itl_ms": {
+            "hisim": 335.923417185221,
+            "mape_percent": 0.7723402420529052,
+            "raw": 338.53808303517616
+          },
+          "mean_tpot_ms": {
+            "hisim": 335.923417185221,
+            "mape_percent": 0.7723402420529218,
+            "raw": 338.5380830351762
+          },
+          "mean_ttft_ms": {
+            "hisim": 42561.46392229166,
+            "mape_percent": 0.5668162307379777,
+            "raw": 42804.08442020416
+          }
+        },
+        "prediction": "hisim"
+      },
+      "32": {
+        "baseline": "raw",
+        "mean_mape_percent": 0.5033625338916734,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 4634.280778977966,
+            "mape_percent": 0.2393709814636333,
+            "raw": 4623.214145901756
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 113132.54958099998,
+            "mape_percent": 0.23715484609956425,
+            "raw": 113401.48670226336
+          },
+          "mean_itl_ms": {
+            "hisim": 444.95600381054675,
+            "mape_percent": 0.7826125124141153,
+            "raw": 448.46575290668665
+          },
+          "mean_tpot_ms": {
+            "hisim": 444.95600381054675,
+            "mape_percent": 0.7826125124141153,
+            "raw": 448.46575290668665
+          },
+          "mean_ttft_ms": {
+            "hisim": 56178.181093249994,
+            "mape_percent": 0.475061817066939,
+            "raw": 56446.33608311415
+          }
+        },
+        "prediction": "hisim"
+      },
+      "4": {
+        "baseline": "raw",
+        "mean_mape_percent": 0.43903054509376493,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 4395.152829308973,
+            "mape_percent": 0.18531037084789065,
+            "raw": 4387.023220310233
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 14910.971824000004,
+            "mape_percent": 0.17873366090752577,
+            "raw": 14937.670469284058
+          },
+          "mean_itl_ms": {
+            "hisim": 49.99110786132816,
+            "mape_percent": 0.7459282473957042,
+            "raw": 50.36680811033474
+          },
+          "mean_tpot_ms": {
+            "hisim": 49.99110786132816,
+            "mape_percent": 0.7459282473957042,
+            "raw": 50.36680811033474
+          },
+          "mean_ttft_ms": {
+            "hisim": 8512.110017750001,
+            "mape_percent": 0.339252198922,
+            "raw": 8541.085839271545
+          }
+        },
+        "prediction": "hisim"
+      },
+      "8": {
+        "baseline": "raw",
+        "mean_mape_percent": 0.4002061001485202,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 4510.393618697699,
+            "mape_percent": 0.14052803525762794,
+            "raw": 4504.064145846797
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 29059.991450999983,
+            "mape_percent": 0.13530825357145268,
+            "raw": 29099.365293979645
+          },
+          "mean_itl_ms": {
+            "hisim": 107.3310159111327,
+            "mape_percent": 0.6963144265549334,
+            "raw": 108.08361773415812
+          },
+          "mean_tpot_ms": {
+            "hisim": 107.3310159111327,
+            "mape_percent": 0.6963144265549334,
+            "raw": 108.08361773415812
+          },
+          "mean_ttft_ms": {
+            "hisim": 15321.621414375,
+            "mape_percent": 0.3325653588036537,
+            "raw": 15372.745841741562
+          }
+        },
+        "prediction": "hisim"
+      }
+    },
+    "b": {
+      "1": {
+        "baseline": "raw",
+        "mean_mape_percent": 0.29202135751011105,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 3753.834661590747,
+            "mape_percent": 0.3054655549727064,
+            "raw": 3742.402909773094
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 4364.603526000003,
+            "mape_percent": 0.2919050870840189,
+            "raw": 4377.381324768066
+          },
+          "mean_itl_ms": {
+            "hisim": 7.4924745156250205,
+            "mape_percent": 0.1572813181728336,
+            "raw": 7.504277341947781
+          },
+          "mean_tpot_ms": {
+            "hisim": 7.4924745156250205,
+            "mape_percent": 0.1572813181728336,
+            "raw": 7.504277341947781
+          },
+          "mean_ttft_ms": {
+            "hisim": 3405.5667879999996,
+            "mape_percent": 0.5481735091481628,
+            "raw": 3424.3381023406982
+          }
+        },
+        "prediction": "hisim"
+      },
+      "16": {
+        "baseline": "raw",
+        "mean_mape_percent": 0.463948348905872,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 12364.540094893091,
+            "mape_percent": 0.276981305012806,
+            "raw": 12330.387227437403
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 21201.273803,
+            "mape_percent": 0.26628434874471857,
+            "raw": 21257.880210876465
+          },
+          "mean_itl_ms": {
+            "hisim": 59.462809796875,
+            "mape_percent": 0.6419260652985295,
+            "raw": 59.846983181210014
+          },
+          "mean_tpot_ms": {
+            "hisim": 59.462809796875,
+            "mape_percent": 0.6419260652985295,
+            "raw": 59.846983181210014
+          },
+          "mean_ttft_ms": {
+            "hisim": 13590.034149,
+            "mape_percent": 0.4926239601747765,
+            "raw": 13657.313346862793
+          }
+        },
+        "prediction": "hisim"
+      },
+      "2": {
+        "baseline": "raw",
+        "mean_mape_percent": 0.39379832133808934,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 4396.689632548474,
+            "mape_percent": 0.2398838008463024,
+            "raw": 4386.167926215567
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 7452.879947999997,
+            "mape_percent": 0.23087216407995506,
+            "raw": 7470.126390457153
+          },
+          "mean_itl_ms": {
+            "hisim": 20.051045289062476,
+            "mape_percent": 0.4995387102596589,
+            "raw": 20.151710885716238
+          },
+          "mean_tpot_ms": {
+            "hisim": 20.051045289062476,
+            "mape_percent": 0.4995387102596589,
+            "raw": 20.151710885716238
+          },
+          "mean_ttft_ms": {
+            "hisim": 4886.346151000001,
+            "mape_percent": 0.49915822124487147,
+            "raw": 4910.859107971191
+          }
+        },
+        "prediction": "hisim"
+      },
+      "24": {
+        "baseline": "raw",
+        "mean_mape_percent": 0.7214199212731894,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 13267.507227764623,
+            "mape_percent": 0.5995512308988737,
+            "raw": 13188.435798597822
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 29637.519184999986,
+            "mape_percent": 0.5877310483239407,
+            "raw": 29812.737902005512
+          },
+          "mean_itl_ms": {
+            "hisim": 94.94328071679676,
+            "mape_percent": 0.6786555934666394,
+            "raw": 95.59202131636812
+          },
+          "mean_tpot_ms": {
+            "hisim": 94.94328071679676,
+            "mape_percent": 0.6786555934666394,
+            "raw": 95.59202131636812
+          },
+          "mean_ttft_ms": {
+            "hisim": 17484.77925325,
+            "mape_percent": 1.0625061402098537,
+            "raw": 17672.551194826763
+          }
+        },
+        "prediction": "hisim"
+      },
+      "32": {
+        "baseline": "raw",
+        "mean_mape_percent": 0.6561158852907717,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 14251.255627542541,
+            "mape_percent": 0.49010186075501916,
+            "raw": 14181.75060394497
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 36788.89872599999,
+            "mape_percent": 0.48404043976143696,
+            "raw": 36967.83801168203
+          },
+          "mean_itl_ms": {
+            "hisim": 120.84375956982414,
+            "mape_percent": 0.7123263913397093,
+            "raw": 121.71073727251037
+          },
+          "mean_tpot_ms": {
+            "hisim": 120.84375956982416,
+            "mape_percent": 0.7123263913396978,
+            "raw": 121.71073727251037
+          },
+          "mean_ttft_ms": {
+            "hisim": 21320.8975010625,
+            "mape_percent": 0.8817843432579955,
+            "raw": 21510.574378073215
+          }
+        },
+        "prediction": "hisim"
+      },
+      "4": {
+        "baseline": "raw",
+        "mean_mape_percent": 0.3996974837984627,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 7151.159653681,
+            "mape_percent": 0.25806278079043227,
+            "raw": 7132.752673784129
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 9164.38776,
+            "mape_percent": 0.24759410852876024,
+            "raw": 9187.134563922882
+          },
+          "mean_itl_ms": {
+            "hisim": 21.59945247460937,
+            "mape_percent": 0.5111696636580666,
+            "raw": 21.710429604597916
+          },
+          "mean_tpot_ms": {
+            "hisim": 21.59945247460937,
+            "mape_percent": 0.5111696636580666,
+            "raw": 21.710429604597916
+          },
+          "mean_ttft_ms": {
+            "hisim": 6399.657843250001,
+            "mape_percent": 0.4704912023569879,
+            "raw": 6429.9100041389465
+          }
+        },
+        "prediction": "hisim"
+      },
+      "8": {
+        "baseline": "raw",
+        "mean_mape_percent": 0.5026077499427571,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 9722.149087784928,
+            "mape_percent": 0.309051157491285,
+            "raw": 9692.195246190262
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 13481.792844000003,
+            "mape_percent": 0.3001466615491692,
+            "raw": 13522.37981557846
+          },
+          "mean_itl_ms": {
+            "hisim": 33.04353880175784,
+            "mape_percent": 0.7194396483512691,
+            "raw": 33.28298982672804
+          },
+          "mean_tpot_ms": {
+            "hisim": 33.04353880175784,
+            "mape_percent": 0.7194396483512691,
+            "raw": 33.28298982672804
+          },
+          "mean_ttft_ms": {
+            "hisim": 9252.219877375,
+            "mape_percent": 0.4649616339707936,
+            "raw": 9295.440107584
+          }
+        },
+        "prediction": "hisim"
+      }
+    },
+    "c": {
+      "1": {
+        "baseline": "raw",
+        "mean_mape_percent": 7.984053776442905,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 159.10715251300263,
+            "mape_percent": 0.08288135269134375,
+            "raw": 159.23913205966764
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 804.4892889999998,
+            "mape_percent": 0.14598177602754073,
+            "raw": 803.316593170166
+          },
+          "mean_itl_ms": {
+            "hisim": 6.229035304687498,
+            "mape_percent": 0.0446327336870507,
+            "raw": 6.231816734854631
+          },
+          "mean_tpot_ms": {
+            "hisim": 6.229035304687498,
+            "mape_percent": 0.0446327336870507,
+            "raw": 6.231816734854631
+          },
+          "mean_ttft_ms": {
+            "hisim": 7.17277,
+            "mape_percent": 39.60214028612154,
+            "raw": 11.87586784362793
+          }
+        },
+        "prediction": "hisim"
+      },
+      "16": {
+        "baseline": "raw",
+        "mean_mape_percent": 3.8442036482842874,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 2376.807176845404,
+            "mape_percent": 0.3973486442734104,
+            "raw": 2367.400343675286
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 861.6601379999995,
+            "mape_percent": 0.30852358229500587,
+            "raw": 864.3267899751663
+          },
+          "mean_itl_ms": {
+            "hisim": 6.289306195312497,
+            "mape_percent": 0.40557277342660397,
+            "raw": 6.263901516208499
+          },
+          "mean_tpot_ms": {
+            "hisim": 6.289306195312497,
+            "mape_percent": 0.40557277342660397,
+            "raw": 6.263901516208499
+          },
+          "mean_ttft_ms": {
+            "hisim": 56.628945,
+            "mape_percent": 17.704000467999812,
+            "raw": 68.81129741668701
+          }
+        },
+        "prediction": "hisim"
+      },
+      "2": {
+        "baseline": "raw",
+        "mean_mape_percent": 7.2394942154331225,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 328.22152034528864,
+            "mape_percent": 0.14462548691860957,
+            "raw": 327.74751390743637
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 779.9610449999998,
+            "mape_percent": 0.06315239779306672,
+            "raw": 780.4539203643799
+          },
+          "mean_itl_ms": {
+            "hisim": 6.016568132812498,
+            "mape_percent": 0.13616540949675898,
+            "raw": 6.0247717879888585
+          },
+          "mean_tpot_ms": {
+            "hisim": 6.016568132812498,
+            "mape_percent": 0.13616540949675898,
+            "raw": 6.0247717879888585
+          },
+          "mean_ttft_ms": {
+            "hisim": 9.840324,
+            "mape_percent": 35.71736237346042,
+            "raw": 15.307903289794922
+          }
+        },
+        "prediction": "hisim"
+      },
+      "24": {
+        "baseline": "raw",
+        "mean_mape_percent": 4.327260086713371,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 3262.9922142499054,
+            "mape_percent": 1.1169861165802568,
+            "raw": 3226.9476569326557
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 941.4671559999995,
+            "mape_percent": 0.9941382424337182,
+            "raw": 950.9206215540568
+          },
+          "mean_itl_ms": {
+            "hisim": 6.6981446562499976,
+            "mape_percent": 0.3851137820772081,
+            "raw": 6.672448138865273
+          },
+          "mean_tpot_ms": {
+            "hisim": 6.6981446562499976,
+            "mape_percent": 0.3851137820772081,
+            "raw": 6.672448138865273
+          },
+          "mean_ttft_ms": {
+            "hisim": 84.10463999999999,
+            "mape_percent": 18.754948510398464,
+            "raw": 103.51970791816711
+          }
+        },
+        "prediction": "hisim"
+      },
+      "32": {
+        "baseline": "raw",
+        "mean_mape_percent": 4.824565586855126,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 4142.381985984622,
+            "mape_percent": 1.6084850302344171,
+            "raw": 4076.807153213654
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 988.8030640000003,
+            "mape_percent": 1.4422513582204892,
+            "raw": 1003.2727792859077
+          },
+          "mean_itl_ms": {
+            "hisim": 6.860261703125002,
+            "mape_percent": 0.6768203043362819,
+            "raw": 6.81414220511444
+          },
+          "mean_tpot_ms": {
+            "hisim": 6.860261703125002,
+            "mape_percent": 0.6768203043362819,
+            "raw": 6.81414220511444
+          },
+          "mean_ttft_ms": {
+            "hisim": 110.689566,
+            "mape_percent": 19.71845093714816,
+            "raw": 137.8767192363739
+          }
+        },
+        "prediction": "hisim"
+      },
+      "4": {
+        "baseline": "raw",
+        "mean_mape_percent": 6.444608129594956,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 653.596511696185,
+            "mape_percent": 0.16352265809236108,
+            "raw": 652.52947814868
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 783.3579139999998,
+            "mape_percent": 0.10027603514247765,
+            "raw": 784.1442227363586
+          },
+          "mean_itl_ms": {
+            "hisim": 5.995441054687499,
+            "mape_percent": 0.0851230595261761,
+            "raw": 5.990341892392617
+          },
+          "mean_tpot_ms": {
+            "hisim": 5.995441054687499,
+            "mape_percent": 0.0851230595261761,
+            "raw": 5.990341892392617
+          },
+          "mean_ttft_ms": {
+            "hisim": 15.941459000000002,
+            "mape_percent": 31.78899583568759,
+            "raw": 23.370802402496338
+          }
+        },
+        "prediction": "hisim"
+      },
+      "8": {
+        "baseline": "raw",
+        "mean_mape_percent": 5.3334902181333375,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 1264.0331129274346,
+            "mape_percent": 0.2601322884942538,
+            "raw": 1260.7534860319486
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 810.10536,
+            "mape_percent": 0.20443553599499886,
+            "raw": 811.7648959159851
+          },
+          "mean_itl_ms": {
+            "hisim": 6.1004176328125,
+            "mape_percent": 0.2987936019316964,
+            "raw": 6.082244276061771
+          },
+          "mean_tpot_ms": {
+            "hisim": 6.1004176328125,
+            "mape_percent": 0.2987936019316964,
+            "raw": 6.082244276061771
+          },
+          "mean_ttft_ms": {
+            "hisim": 29.251903,
+            "mape_percent": 25.605296062314043,
+            "raw": 39.31987285614014
+          }
+        },
+        "prediction": "hisim"
+      }
+    },
+    "d": {
+      "1": {
+        "baseline": "raw",
+        "mean_mape_percent": 13.080687051027507,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 19.865956877135044,
+            "mape_percent": 0.06703448437796071,
+            "raw": 19.85264875640582
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 6443.1832199999935,
+            "mape_percent": 0.055732222937311476,
+            "raw": 6446.7761516571045
+          },
+          "mean_itl_ms": {
+            "hisim": 6.285162601562494,
+            "mape_percent": 0.05524716018346416,
+            "raw": 6.281692145040891
+          },
+          "mean_tpot_ms": {
+            "hisim": 6.285162601562494,
+            "mape_percent": 0.05524716018346416,
+            "raw": 6.281692145040891
+          },
+          "mean_ttft_ms": {
+            "hisim": 7.176716000000001,
+            "mape_percent": 65.17017422745533,
+            "raw": 20.605087280273438
+          }
+        },
+        "prediction": "hisim"
+      },
+      "16": {
+        "baseline": "raw",
+        "mean_mape_percent": 5.442384493462122,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 296.6462193526272,
+            "mape_percent": 0.1864378343702482,
+            "raw": 296.0941877612689
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 6903.846624000003,
+            "mape_percent": 0.16486641400257906,
+            "raw": 6915.247544646263
+          },
+          "mean_itl_ms": {
+            "hisim": 6.686719580078129,
+            "mape_percent": 0.03852304751586735,
+            "raw": 6.684144643860945
+          },
+          "mean_tpot_ms": {
+            "hisim": 6.686719580078129,
+            "mape_percent": 0.03852304751586735,
+            "raw": 6.684144643860945
+          },
+          "mean_ttft_ms": {
+            "hisim": 56.645773999999996,
+            "mape_percent": 26.78357212390605,
+            "raw": 77.36757397651672
+          }
+        },
+        "prediction": "hisim"
+      },
+      "2": {
+        "baseline": "raw",
+        "mean_mape_percent": 12.850748261160664,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 40.89840782233148,
+            "mape_percent": 0.3474749171860829,
+            "raw": 40.756788206264055
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 6259.4123739999995,
+            "mape_percent": 0.3376106303383259,
+            "raw": 6280.616402626038
+          },
+          "mean_itl_ms": {
+            "hisim": 6.103091306640624,
+            "mape_percent": 0.1658058437319783,
+            "raw": 6.113227394901996
+          },
+          "mean_tpot_ms": {
+            "hisim": 6.103091306640624,
+            "mape_percent": 0.1658058437319783,
+            "raw": 6.113227394901996
+          },
+          "mean_ttft_ms": {
+            "hisim": 9.846876000000002,
+            "mape_percent": 63.23704407081495,
+            "raw": 26.784777641296387
+          }
+        },
+        "prediction": "hisim"
+      },
+      "24": {
+        "baseline": "raw",
+        "mean_mape_percent": 4.2857118737260675,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 409.1706328138629,
+            "mape_percent": 0.13263135094631048,
+            "raw": 408.62866309764263
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 7507.870197999996,
+            "mape_percent": 0.10531933497874908,
+            "raw": 7515.785773595174
+          },
+          "mean_itl_ms": {
+            "hisim": 7.249764385742184,
+            "mape_percent": 0.09702335583571653,
+            "raw": 7.242737239018525
+          },
+          "mean_tpot_ms": {
+            "hisim": 7.249764385742184,
+            "mape_percent": 0.09702335583570426,
+            "raw": 7.242737239018526
+          },
+          "mean_ttft_ms": {
+            "hisim": 84.111467,
+            "mape_percent": 20.99656197103386,
+            "raw": 106.46557807922363
+          }
+        },
+        "prediction": "hisim"
+      },
+      "32": {
+        "baseline": "raw",
+        "mean_mape_percent": 13.410987696273185,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 527.8982895437341,
+            "mape_percent": 2.2045573046034677,
+            "raw": 516.5114975944
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 7759.070414000013,
+            "mape_percent": 2.1235266545105103,
+            "raw": 7927.41110175848
+          },
+          "mean_itl_ms": {
+            "hisim": 7.468961746093763,
+            "mape_percent": 0.11657367799978219,
+            "raw": 7.460265040747232
+          },
+          "mean_tpot_ms": {
+            "hisim": 7.468961746093763,
+            "mape_percent": 0.11657367799978219,
+            "raw": 7.460265040747232
+          },
+          "mean_ttft_ms": {
+            "hisim": 110.85358599999999,
+            "mape_percent": 62.493707166252385,
+            "raw": 295.55996507406235
+          }
+        },
+        "prediction": "hisim"
+      },
+      "4": {
+        "baseline": "raw",
+        "mean_mape_percent": 6.333568635216233,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 80.36787337955413,
+            "mape_percent": 0.009220566578986513,
+            "raw": 80.37528443616861
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 6370.704840999994,
+            "mape_percent": 0.016732533097247284,
+            "raw": 6369.639039039612
+          },
+          "mean_itl_ms": {
+            "hisim": 6.2058241367187446,
+            "mape_percent": 0.034901860132615474,
+            "raw": 6.203658944350883
+          },
+          "mean_tpot_ms": {
+            "hisim": 6.2058241367187446,
+            "mape_percent": 0.034901860132615474,
+            "raw": 6.203658944350883
+          },
+          "mean_ttft_ms": {
+            "hisim": 15.940925000000002,
+            "mape_percent": 31.5720863561397,
+            "raw": 23.295938968658447
+          }
+        },
+        "prediction": "hisim"
+      },
+      "8": {
+        "baseline": "raw",
+        "mean_mape_percent": 5.685334145209991,
+        "metrics": {
+          "input_throughput": {
+            "hisim": 157.37545995423724,
+            "mape_percent": 0.03153169044352058,
+            "raw": 157.325852453454
+          },
+          "mean_e2e_latency_ms": {
+            "hisim": 6506.732372999996,
+            "mape_percent": 0.018892643521995673,
+            "raw": 6507.9618990421295
+          },
+          "mean_itl_ms": {
+            "hisim": 6.325662676757808,
+            "mape_percent": 0.06130821686033501,
+            "raw": 6.321786901934522
+          },
+          "mean_tpot_ms": {
+            "hisim": 6.325662676757808,
+            "mape_percent": 0.06130821686033501,
+            "raw": 6.321786901934522
+          },
+          "mean_ttft_ms": {
+            "hisim": 29.253792,
+            "mape_percent": 28.253629958363767,
+            "raw": 40.7738983631134
+          }
+        },
+        "prediction": "hisim"
+      }
+    }
+  }
+}

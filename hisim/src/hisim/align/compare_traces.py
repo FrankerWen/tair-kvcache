@@ -3050,7 +3050,9 @@ def build_torch_profile_batch_summary(
         if anchor_s is not None:
             alignment_offset_s = anchor_s - profile_anchor_us / 1_000_000.0
 
-        # Use PyTorch Profile correlation ID mapping for exact CPU-GPU trace tracking
+        # Use PyTorch Profile correlation ID mapping for exact CPU-GPU trace tracking (optimized with binary search)
+        import bisect
+        batch_starts = [b["start_us"] for b in batch_events]
         correlation_to_batch = {}
         for event in trace_events:
             if not isinstance(event, dict):
@@ -3060,11 +3062,12 @@ def build_torch_profile_batch_summary(
                 ts_us = event.get("ts")
                 corr_id = event["args"]["correlation"]
                 
-                # Check which batch CPU interval contains this launch
-                for idx, batch in enumerate(batch_events):
+                # Check which batch CPU interval contains this launch using binary search
+                idx = bisect.bisect_right(batch_starts, ts_us) - 1
+                if 0 <= idx < len(batch_events):
+                    batch = batch_events[idx]
                     if batch["start_us"] <= ts_us < batch["end_us"]:
                         correlation_to_batch[corr_id] = idx
-                        break
 
         assigned_gpu_by_batch = {idx: [] for idx in range(len(batch_events))}
         for item in gpu_events:
