@@ -425,6 +425,24 @@ def main() -> None:
     os.environ["HISIM_CONFIG_PATH"] = str(sim_config)
 
     actual_events = event_log.load_jsonl(Path(args.actual_dir) / "events.jsonl")
+    
+    # Merge asynchronous CUDA timing events into main batch_forward events
+    cuda_durations_by_index = {}
+    for row in actual_events:
+        if row.get("event") == "batch_forward_cuda_duration":
+            b_idx = row.get("batch_index")
+            if b_idx is not None:
+                cuda_durations_by_index[b_idx] = row
+                
+    for row in actual_events:
+        if row.get("event") == "batch_forward":
+            b_idx = row.get("batch_index")
+            if b_idx is not None and b_idx in cuda_durations_by_index:
+                cuda_row = cuda_durations_by_index[b_idx]
+                if cuda_row.get("duration_cuda_ms") is not None:
+                    row["duration_cuda_ms"] = cuda_row["duration_cuda_ms"]
+                    row["duration_cuda_s"] = cuda_row.get("duration_cuda_s") or (cuda_row["duration_cuda_ms"] / 1000.0)
+
     duration_overrides_by_index = load_torch_profile_duration_overrides(
         Path(args.actual_dir),
         args.replay_duration_source,

@@ -174,11 +174,14 @@ class _EnvTraceReplayTimePredictor:
 
         # 2. Try exact shape lookup across all batches
         if matched_row is None:
+            exact_matches = []
             for row in self.batches:
                 expected = row.get("request_info") or []
                 if sorted(expected) == sorted(request_info):
-                    matched_row = row
-                    break
+                    exact_matches.append(row)
+            if exact_matches:
+                exact_matches.sort(key=lambda r: get_row_duration(r)[0])
+                matched_row = exact_matches[len(exact_matches) // 2]
 
         # 3. Fall back to mode + closest tokens/size lookup
         if matched_row is None:
