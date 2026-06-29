@@ -11,7 +11,7 @@ import matplotlib.pyplot as plt
 # Define paths
 SCRIPT_DIR = Path(__file__).parent.resolve()
 COMPARE_ROOT = Path("/workspace/hisim_align/hisim_sglang_compare")
-ARTIFACTS_DIR = Path("/root/.gemini/antigravity-ide/brain/673e441c-9d57-4fd7-a35d-67c96e56874a")
+ARTIFACTS_DIR = Path("/root/.gemini/antigravity-ide/brain/1211e98e-1148-48af-827a-a28ba88c4cbf")
 
 # Config defaults
 ENV_DEFAULTS = {
@@ -35,11 +35,11 @@ ENV_DEFAULTS = {
     "ACTUAL_SGLANG_CUDA_TIMING_MODE": "off",
     "ACTUAL_SGLANG_STREAM": "1",
     "HISIM_REPLAY_DURATION_SOURCE": "torch_profile_gpu_kernel_total",
-    "SKIP_COLLECT": "0",
+    "SKIP_COLLECT": "1",
     "SKIP_REPLAY": "0",
     "SKIP_COMPARE": "0",
     "RAW_SGLANG_COLLECT": "1",
-    "SKIP_RAW_SGLANG_COLLECT": "0",
+    "SKIP_RAW_SGLANG_COLLECT": "1",
     "RAW_SGLANG_WARMUP_REQUESTS": "1",
     "RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP": "1",
     "RAW_SGLANG_STREAM": "1",
@@ -83,7 +83,8 @@ METRIC_LABELS = {
 def free_ports():
     print("[sweeps] Ensuring ports 31020 and 31021 are free...")
     try:
-        subprocess.run("fuser -k -n tcp 31020 31021 || true", shell=True, check=True)
+        subprocess.run("fuser -k -n tcp 31020 31021 || /usr/bin/fuser -k -n tcp 31020 31021 || true", shell=True, check=True)
+        subprocess.run("pkill -9 -f sglang.launch_server || pkill -9 -f sglang.srt || true", shell=True, check=True)
         time.sleep(2)
     except Exception as e:
         print(f"[sweeps] Warning free_ports failed: {e}")
@@ -224,12 +225,16 @@ def generate_mape_markdown_table(results, method_key, sweep_points):
                 run_data = results[method_key].get(scenario_key, {}).get(str(pt))
                 if run_data and "metrics" in run_data and metric in run_data["metrics"]:
                     m_mape = run_data["metrics"][metric]["mape_percent"]
-                    mape_vals.append(m_mape)
-                    row_str += f" `{m_mape:.2f}%` |"
+                    if m_mape is not None:
+                        mape_vals.append(m_mape)
+                        row_str += f" `{m_mape:.2f}%` |"
+                    else:
+                        row_str += " `N/A` |"
                 else:
                     row_str += " `N/A` |"
             
-            avg_mape = sum(mape_vals) / len(mape_vals) if mape_vals else 0.0
+            valid_mape_vals = [v for v in mape_vals if v is not None]
+            avg_mape = sum(valid_mape_vals) / len(valid_mape_vals) if valid_mape_vals else 0.0
             row_str += f" **`{avg_mape:.2f}%`** |\n"
             md += row_str
         md += "| | | " + " | ".join("" for _ in sweep_points) + " | |\n" # empty row separator

@@ -748,6 +748,13 @@ def run_torch_profile_probe(
         return None
 
     profile_dir = Path(args.torch_profile_dir)
+    if profile_dir.exists():
+        for path in profile_dir.glob("*.trace.json*"):
+            try:
+                if path.is_file():
+                    path.unlink()
+            except Exception:
+                pass
     profile_dir.mkdir(parents=True, exist_ok=True)
     profile_payload, profile_rids = profile_probe_payload(args, payload)
     response_path = Path(args.out_dir) / "torch_profile_probe_response.json"
@@ -842,11 +849,16 @@ def run_torch_profile_probe(
             endpoint="/stop_profile",
         )
 
-    trace_files = sorted(
-        str(path)
-        for path in profile_dir.glob("*.trace.json*")
-        if path.is_file()
-    )
+    trace_files = []
+    for _ in range(10):
+        trace_files = sorted(
+            str(path)
+            for path in profile_dir.glob("*.trace.json*")
+            if path.is_file()
+        )
+        if trace_files:
+            break
+        time.sleep(0.5)
     manifest = {
         "schema": SCHEMA_VERSION,
         "source": "sglang_actual",

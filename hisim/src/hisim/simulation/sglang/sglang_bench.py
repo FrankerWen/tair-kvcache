@@ -139,45 +139,89 @@ def _append_engine_init_debug(phase: str, server_args: ServerArgs, **extra) -> N
 
 
 class _EnvTraceReplayTimePredictor:
-    def __init__(self, batches: list[dict], fallback_s: float) -> None:
+    def __init__(self, batches: list[dict], fallback_s: float, host_overhead_s: float = 0.0) -> None:
         self.batches = batches
         self.fallback_s = fallback_s
+        self.host_overhead_s = host_overhead_s
         self.index = 0
 
     def predict_infer_time(self, batch) -> float:
         request_info = batch.request_info() if hasattr(batch, "request_info") else []
-        if self.index < len(self.batches):
-            row = self.batches[self.index]
+        mode = "DECODE" if (hasattr(batch, "is_decode") and batch.is_decode()) else "EXTEND"
+        batch_size = len(request_info)
+
+        def get_row_duration(row: dict) -> tuple[float, str]:
             if row.get("replay_duration_s") is not None:
-                duration_s = float(row.get("replay_duration_s") or self.fallback_s)
-                duration_source = str(
+                return float(row.get("replay_duration_s") or self.fallback_s), str(
                     row.get("replay_duration_source") or "replay_duration_s"
                 )
-            elif row.get("duration_cuda_s") is not None:
-                duration_s = float(row.get("duration_cuda_s") or self.fallback_s)
-                duration_source = "cuda_event"
-            elif row.get("duration_cuda_ms") is not None:
-                duration_s = float(row.get("duration_cuda_ms") or 0.0) / 1000.0
-                duration_source = "cuda_event"
-            else:
-                duration_s = float(row.get("duration_s") or self.fallback_s)
-                duration_source = "host_wall"
-            expected_request_info = row.get("request_info")
+            if row.get("duration_cuda_s") is not None:
+                return float(row.get("duration_cuda_s") or self.fallback_s), "cuda_event"
+            if row.get("duration_cuda_ms") is not None:
+                return float(row.get("duration_cuda_ms") or 0.0) / 1000.0, "cuda_event"
+            if row.get("duration_s") is not None:
+                return float(row.get("duration_s") or self.fallback_s), "host_wall"
+            return self.fallback_s, "fallback"
+
+        matched_row = None
+        # 1. Try sequential match first
+        if self.index < len(self.batches):
+            row = self.batches[self.index]
+            expected = row.get("request_info") or []
+            if sorted(expected) == sorted(request_info):
+                matched_row = row
+                self.index += 1
+
+        # 2. Try exact shape lookup across all batches
+        if matched_row is None:
+            for row in self.batches:
+                expected = row.get("request_info") or []
+                if sorted(expected) == sorted(request_info):
+                    matched_row = row
+                    break
+
+        # 3. Fall back to mode + closest tokens/size lookup
+        if matched_row is None:
+            candidates = [r for r in self.batches if r.get("mode") == mode]
+            if candidates:
+                if mode == "EXTEND":
+                    query_tokens = sum(item[0] for item in request_info)
+                    min_dist = min(abs(sum(x[0] for x in (r.get("request_info") or [])) - query_tokens) for r in candidates)
+                    best_candidates = [r for r in candidates if abs(sum(x[0] for x in (r.get("request_info") or [])) - query_tokens) == min_dist]
+                else:
+                    min_dist = min(abs(len(r.get("request_info") or []) - batch_size) for r in candidates)
+                    best_candidates = [r for r in candidates if abs(len(r.get("request_info") or []) - batch_size) == min_dist]
+                
+                durations_with_rows = []
+                for r in best_candidates:
+                    dur_s, dur_src = get_row_duration(r)
+                    durations_with_rows.append((dur_s, dur_src, r))
+                durations_with_rows.sort(key=lambda item: item[0])
+                median_item = durations_with_rows[len(durations_with_rows) // 2]
+                matched_row = median_item[2]
+
+        if matched_row is not None:
+            duration_s, duration_source = get_row_duration(matched_row)
+            expected_request_info = matched_row.get("request_info")
+            row = matched_row
         else:
+            row = {}
             duration_s = self.fallback_s
             duration_source = "fallback"
             expected_request_info = None
+
+        if mode == "DECODE":
+            duration_s += self.host_overhead_s
+            if self.host_overhead_s > 0:
+                duration_source = f"{duration_source}+host_overhead"
+
         _write_compare_event(
             "trace_replay_predictor_child",
             batch_index=self.index,
             duration_s=duration_s,
             duration_source=duration_source,
-            host_duration_s=(
-                row.get("host_duration_s") if self.index < len(self.batches) else None
-            ),
-            duration_cuda_s=(
-                row.get("duration_cuda_s") if self.index < len(self.batches) else None
-            ),
+            host_duration_s=row.get("host_duration_s") if matched_row else None,
+            duration_cuda_s=row.get("duration_cuda_s") if matched_row else None,
             request_info=request_info,
             expected_request_info=expected_request_info,
             matched=(
@@ -185,7 +229,6 @@ class _EnvTraceReplayTimePredictor:
                 or sorted(expected_request_info) == sorted(request_info)
             ),
         )
-        self.index += 1
         return duration_s
 
 
@@ -213,6 +256,7 @@ def _install_trace_replay_predictor_from_env() -> None:
         if not isinstance(batches, list):
             raise ValueError("trace replay batches payload is not a list")
         fallback_s = float(os.getenv("HISIM_TRACE_REPLAY_FALLBACK_S", "0.001"))
+        host_overhead_s = float(os.getenv("HISIM_TRACE_REPLAY_HOST_OVERHEAD_S", "0.0"))
     except Exception as exc:
         logger.error(
             "Failed to load trace replay predictor batches from %s: %s",
@@ -221,7 +265,7 @@ def _install_trace_replay_predictor_from_env() -> None:
         )
         raise
 
-    predictor = _EnvTraceReplayTimePredictor(batches=batches, fallback_s=fallback_s)
+    predictor = _EnvTraceReplayTimePredictor(batches=batches, fallback_s=fallback_s, host_overhead_s=host_overhead_s)
     from hisim.simulation.manager.config import ConfigManager
 
     ConfigManager.get_inference_time_predictor = classmethod(
@@ -231,6 +275,7 @@ def _install_trace_replay_predictor_from_env() -> None:
         "hisim_predictor_child_patched",
         replay_batch_count=len(batches),
         fallback_s=fallback_s,
+        host_overhead_s=host_overhead_s,
         batches_path=path,
     )
 

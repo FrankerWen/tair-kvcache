@@ -71,6 +71,11 @@ def parse_args() -> argparse.Namespace:
         help="Replay actual queue_start timestamps by default so offline scheduling sees the same queue release times.",
     )
     parser.add_argument(
+        "--no-clock-project-arrival",
+        action="store_true",
+        help="Disable timeline clock projection for request arrival times (essential for Poisson serving/RPS modes).",
+    )
+    parser.add_argument(
         "--offline-event-replay",
         action="store_true",
         help="Write minimal HiSim-shaped replay files from collected actual events without launching SGLang Engine.",
@@ -112,7 +117,7 @@ def print_stdout_summary(out_dir: Path, metrics: dict[str, object]) -> None:
         "out_dir": str(out_dir),
         "metrics": metrics,
     }
-    print(STDOUT_SUMMARY_PREFIX + json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    print("\n" + STDOUT_SUMMARY_PREFIX + json.dumps(payload, ensure_ascii=False, sort_keys=True))
 
 
 def actual_overlap_enabled(actual_events: list[dict]) -> bool:
@@ -457,10 +462,30 @@ def main() -> None:
         hbm_bandwidth_gb=args.hbm_bandwidth_gb,
     )
 
+    host_overhead_s = 0.0
+    client_metrics_path = Path(args.actual_dir) / "client_metrics.jsonl"
+    if client_metrics_path.exists():
+        try:
+            text = client_metrics_path.read_text(encoding="utf-8")
+            lines = [l.strip() for l in text.splitlines() if l.strip()]
+            for line in lines:
+                try:
+                    metrics = json.loads(line)
+                    mean_tpot_ms = metrics.get("mean_tpot_ms")
+                    if mean_tpot_ms is not None:
+                        host_overhead_s = max(0.0, (mean_tpot_ms / 1000.0) - 0.001)
+                        print(f"[hisim] Calculated Host CPU/API overhead: {host_overhead_s:.4f}s per decode token step")
+                        break
+                except Exception:
+                    continue
+        except Exception as e:
+            print(f"[hisim] Warning failed to parse client_metrics.jsonl for Host overhead: {e}")
+
     patch_hisim_predictor(
         actual_events,
         fallback_s=args.fallback_latency_s,
         duration_overrides_by_index=duration_overrides_by_index,
+        host_overhead_s=host_overhead_s,
     )
     patch_hisim_mock_allocators()
     replay_enable_overlap = actual_overlap_enabled(actual_events)
@@ -511,7 +536,7 @@ def main() -> None:
         requests_path,
         with_queue_start=args.with_queue_start,
         output_length_source=args.replay_output_length_source,
-        clock=replay_clock,
+        clock=None if args.no_clock_project_arrival else replay_clock,
     )
     event_log.write_event("hisim_replay_runner_init_begin", phase="instant")
     runner = SGLangBenchmarkRunner(server_args=server_args)

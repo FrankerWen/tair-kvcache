@@ -378,6 +378,9 @@ if [[ "${SKIP_REPLAY}" != "1" ]]; then
     --replay-output-length-source "${REPLAY_OUTPUT_LENGTH_SOURCE}"
     --replay-duration-source "${HISIM_REPLAY_DURATION_SOURCE}"
   )
+  if [[ "${WORKLOAD_MODE}" == "bench" || "${WORKLOAD_MODE}" == "bench_serving" ]]; then
+    HISIM_REPLAY_ARGS+=(--no-clock-project-arrival)
+  fi
   if [[ "${HISIM_OFFLINE_EVENT_REPLAY}" == "1" ]]; then
     HISIM_REPLAY_ARGS+=(--offline-event-replay)
   fi

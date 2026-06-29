@@ -1716,10 +1716,11 @@ def load_stdout_summary(path: Path) -> dict[str, Any] | None:
     except OSError:
         return None
     for line in lines:
-        if not line.startswith(STDOUT_SUMMARY_PREFIX):
+        if STDOUT_SUMMARY_PREFIX not in line:
             continue
         try:
-            payload = json.loads(line[len(STDOUT_SUMMARY_PREFIX) :])
+            prefix_idx = line.find(STDOUT_SUMMARY_PREFIX)
+            payload = json.loads(line[prefix_idx + len(STDOUT_SUMMARY_PREFIX) :])
         except json.JSONDecodeError:
             continue
         if isinstance(payload, dict):
@@ -1968,7 +1969,12 @@ def load_stdout_metrics_from_dir(
     fallback_path = out_dir / fallback_json_name
     if fallback_path.exists():
         try:
-            data = json.loads(fallback_path.read_text(encoding="utf-8"))
+            text = fallback_path.read_text(encoding="utf-8")
+            if fallback_json_name.endswith(".jsonl") or "\n" in text.strip():
+                lines = [l.strip() for l in text.splitlines() if l.strip()]
+                data = json.loads(lines[0]) if lines else None
+            else:
+                data = json.loads(text)
         except Exception:
             data = None
         if isinstance(data, dict):
@@ -2881,9 +2887,10 @@ def torch_profile_trace_files(actual_dir: Path) -> list[Path]:
                     paths.append(path.resolve())
         except Exception:
             pass
-    profile_dir = actual_dir / "torch_profile"
-    if profile_dir.exists():
-        paths.extend(path.resolve() for path in profile_dir.rglob("*.trace.json*"))
+    if not paths:
+        profile_dir = actual_dir / "torch_profile"
+        if profile_dir.exists():
+            paths.extend(path.resolve() for path in profile_dir.rglob("*.trace.json*"))
     out = []
     seen = set()
     for path in paths:
