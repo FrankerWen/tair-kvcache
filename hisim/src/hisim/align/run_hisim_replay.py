@@ -480,9 +480,17 @@ def main() -> None:
         hbm_bandwidth_gb=args.hbm_bandwidth_gb,
     )
 
+    replay_batches = actual_forward_batches(actual_events)
+    has_cuda_event_durations = any(
+        row.get("duration_cuda_s") is not None or row.get("duration_cuda_ms") is not None
+        for row in replay_batches
+    )
+
     host_overhead_s = 0.0
     client_metrics_path = Path(args.actual_dir) / "client_metrics.jsonl"
-    if client_metrics_path.exists():
+    if has_cuda_event_durations:
+        print("[hisim] Skipping Host CPU/API overhead because CUDA event batch durations are available.")
+    elif client_metrics_path.exists():
         try:
             text = client_metrics_path.read_text(encoding="utf-8")
             lines = [l.strip() for l in text.splitlines() if l.strip()]
@@ -498,6 +506,13 @@ def main() -> None:
                     continue
         except Exception as e:
             print(f"[hisim] Warning failed to parse client_metrics.jsonl for Host overhead: {e}")
+    event_log.write_event(
+        "hisim_replay_host_overhead_config",
+        phase="instant",
+        host_overhead_s=host_overhead_s,
+        skipped_for_cuda_event_durations=has_cuda_event_durations,
+        client_metrics_path=str(client_metrics_path),
+    )
 
     patch_hisim_predictor(
         actual_events,
