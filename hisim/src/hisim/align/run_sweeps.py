@@ -38,11 +38,12 @@ ENV_DEFAULTS = {
     "SKIP_COLLECT": "1",
     "SKIP_REPLAY": "0",
     "SKIP_COMPARE": "0",
-    "RAW_SGLANG_COLLECT": "1",
+    "RAW_SGLANG_COLLECT": "0",
     "SKIP_RAW_SGLANG_COLLECT": "1",
     "RAW_SGLANG_WARMUP_REQUESTS": "1",
     "RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP": "1",
     "RAW_SGLANG_STREAM": "1",
+    "MAPE_USE_RAW": "0",
     "DISABLE_OVERLAP_SCHEDULE": "0",
     "DISABLE_CUDA_GRAPH": "0",
     "PORT": "31020",
@@ -80,6 +81,38 @@ METRIC_LABELS = {
     "input_throughput": "Input Throughput (tok/s)"
 }
 
+def selected_mape_filename(mape_use_raw: bool) -> str:
+    return "raw_hisim_stdout_mape.json" if mape_use_raw else "actual_hisim_stdout_mape.json"
+
+
+def empty_results() -> dict:
+    return {
+        method_key: {scenario_key: {} for scenario_key in SCENARIOS}
+        for method_key in METHODS
+    }
+
+
+def raw_data_available(run_root: Path) -> bool:
+    raw_dir = run_root / "raw_sglang"
+    return (raw_dir / "raw_events.jsonl").exists() and (raw_dir / "client_metrics.jsonl").exists()
+
+
+def actual_data_available(run_root: Path) -> bool:
+    actual_dir = run_root / "actual"
+    return (actual_dir / "events.jsonl").exists() and (actual_dir / "requests.jsonl").exists()
+
+
+def hisim_replay_available(run_root: Path) -> bool:
+    hisim_dir = run_root / "hisim_real"
+    return (hisim_dir / "iteration.jsonl").exists() and (hisim_dir / "request.jsonl").exists()
+
+
+def get_metric_pair(run_data: dict, metric: str) -> tuple[float | None, float | None, str, str]:
+    baseline = str(run_data.get("baseline") or "actual")
+    prediction = str(run_data.get("prediction") or "hisim")
+    row = ((run_data.get("metrics") or {}).get(metric)) or {}
+    return row.get(baseline), row.get(prediction), baseline, prediction
+
 def free_ports():
     print("[sweeps] Ensuring ports 31020 and 31021 are free...")
     try:
@@ -89,7 +122,7 @@ def free_ports():
     except Exception as e:
         print(f"[sweeps] Warning free_ports failed: {e}")
 
-def run_pipeline(scenario_key, method_key, point_val):
+def run_pipeline(scenario_key, method_key, point_val, *, mape_use_raw=False):
     scenario = SCENARIOS[scenario_key]
     method = METHODS[method_key]
     
@@ -97,14 +130,21 @@ def run_pipeline(scenario_key, method_key, point_val):
     run_name = f"sweep_{scenario_key}_{method_key}_point_{point_val}"
     run_root = COMPARE_ROOT / run_name
     
-    env = os.environ.copy()
-    env.update(ENV_DEFAULTS)
+    env = dict(ENV_DEFAULTS)
+    env.update(os.environ)
     
     env["RUN_ROOT"] = str(run_root)
     env["ACTUAL_DIR"] = str(run_root / "actual")
     env["HISIM_DIR"] = str(run_root / "hisim_real")
     env["COMPARE_DIR"] = str(run_root / "compare_semantic_two_axis")
     env["RAW_DIR"] = str(run_root / "raw_sglang")
+    env["MAPE_USE_RAW"] = "1" if mape_use_raw else "0"
+    existing_actual = actual_data_available(run_root)
+    existing_hisim = hisim_replay_available(run_root)
+    if existing_actual:
+        env["SKIP_COLLECT"] = "1"
+    if existing_actual and existing_hisim:
+        env["SKIP_REPLAY"] = "1"
     
     env["WORKLOAD_MODE"] = method["workload_mode"]
     env["GENERATE_INPUT_LEN"] = str(scenario["input_len"])
@@ -124,6 +164,23 @@ def run_pipeline(scenario_key, method_key, point_val):
         env["RANDOM_OUTPUT_LEN"] = str(scenario["output_len"])
         env["GENERATE_INPUT_LEN"] = str(scenario["input_len"])
         env["GENERATE_OUTPUT_LEN"] = str(scenario["output_len"])
+        # Configure recommended timing parameters for RPS serving workloads
+        env["ACTUAL_SGLANG_CUDA_TIMING_MODE"] = "async"
+        env["ACTUAL_SGLANG_TORCH_PROFILE"] = "0"
+        env["HISIM_REPLAY_DURATION_SOURCE"] = "actual"
+        if not actual_data_available(run_root):
+            env["SKIP_COLLECT"] = "0"
+    if mape_use_raw:
+        env["RAW_SGLANG_COLLECT"] = "1"
+        skip_raw_collect_explicit = "SKIP_RAW_SGLANG_COLLECT" in os.environ
+        if raw_data_available(run_root):
+            if not skip_raw_collect_explicit:
+                env["SKIP_RAW_SGLANG_COLLECT"] = "1"
+        else:
+            env["SKIP_RAW_SGLANG_COLLECT"] = "0"
+    else:
+        env["RAW_SGLANG_COLLECT"] = "0"
+        env["SKIP_RAW_SGLANG_COLLECT"] = "1"
         
     print(f"\n========================================================")
     print(f"[sweeps] RUNNING: Scenario {scenario_key} ({scenario['name']}) | Method {method_key} | Point {point_val}")
@@ -136,14 +193,23 @@ def run_pipeline(scenario_key, method_key, point_val):
     
     start_time = time.time()
     try:
-        res = subprocess.run(cmd, cwd=str(SCRIPT_DIR), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=1200)
+        timeout_s = int(env.get("SWEEP_POINT_TIMEOUT_SEC", "2400"))
+        res = subprocess.run(
+            cmd,
+            cwd=str(SCRIPT_DIR),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout_s,
+        )
         duration = time.time() - start_time
         print(f"[sweeps] Completed in {duration:.1f}s with code {res.returncode}")
         
         # Verify result output
-        mape_json_path = run_root / "compare_semantic_two_axis" / "raw_hisim_stdout_mape.json"
+        mape_json_path = run_root / "compare_semantic_two_axis" / selected_mape_filename(mape_use_raw)
         if not mape_json_path.exists():
-            print(f"[sweeps] Error: raw_hisim_stdout_mape.json missing at {mape_json_path}!")
+            print(f"[sweeps] Error: selected MAPE JSON missing at {mape_json_path}!")
             print(f"[sweeps] Run log tail:\n" + "\n".join(res.stdout.splitlines()[-40:]))
             return None
         
@@ -151,14 +217,23 @@ def run_pipeline(scenario_key, method_key, point_val):
             return json.load(f)
             
     except subprocess.TimeoutExpired as e:
-        print(f"[sweeps] Timeout expired after 5 minutes!")
+        timeout_s = int(env.get("SWEEP_POINT_TIMEOUT_SEC", "2400"))
+        print(f"[sweeps] Timeout expired after {timeout_s} seconds!")
         free_ports()
         return None
     except Exception as e:
         print(f"[sweeps] Run encountered exception: {e}")
         return None
 
-def plot_curves(results, method_key, sweep_points, output_png):
+def plot_curves(
+    results,
+    method_key,
+    sweep_points,
+    output_png,
+    *,
+    target_scenarios=None,
+    mape_use_raw=False,
+):
     print(f"[sweeps] Generating plots for {method_key}...")
     
     if "seaborn-v0_8-whitegrid" in plt.style.available:
@@ -166,34 +241,39 @@ def plot_curves(results, method_key, sweep_points, output_png):
     else:
         plt.style.use("ggplot")
         
-    fig, axes = plt.subplots(4, 5, figsize=(25, 16), sharex=True)
-    fig.suptitle(f"Performance Comparison: HiSim Simulation vs Raw SGLang ({METHODS[method_key]['xlabel']} Sweep)", fontsize=22, weight="bold")
+    scenario_keys = list(target_scenarios or sorted(SCENARIOS.keys()))
+    fig_height = max(4, 4 * len(scenario_keys))
+    fig, axes = plt.subplots(len(scenario_keys), 5, figsize=(25, fig_height), sharex=True, squeeze=False)
+    baseline_name = "Raw SGLang" if mape_use_raw else "Actual SGLang"
+    fig.suptitle(f"Performance Comparison: HiSim Simulation vs {baseline_name} ({METHODS[method_key]['xlabel']} Sweep)", fontsize=22, weight="bold")
     
     method = METHODS[method_key]
     
-    for r_idx, scenario_key in enumerate(sorted(SCENARIOS.keys())):
+    for r_idx, scenario_key in enumerate(scenario_keys):
         scenario = SCENARIOS[scenario_key]
         for c_idx, metric in enumerate(METRIC_KEYS):
             ax = axes[r_idx, c_idx]
             
             # Collect points for curves
             x_vals = []
-            y_raw = []
+            y_baseline = []
             y_hisim = []
+            baseline_key = "raw" if mape_use_raw else "actual"
             
             for pt in sweep_points:
                 run_data = results[method_key].get(scenario_key, {}).get(str(pt))
                 if run_data and "metrics" in run_data and metric in run_data["metrics"]:
+                    baseline_value, hisim_value, baseline_key, _ = get_metric_pair(run_data, metric)
                     x_vals.append(pt)
-                    y_raw.append(run_data["metrics"][metric]["raw"])
-                    y_hisim.append(run_data["metrics"][metric]["hisim"])
+                    y_baseline.append(baseline_value)
+                    y_hisim.append(hisim_value)
             
             if x_vals:
                 ax.plot(x_vals, y_hisim, label="simulate (hisim)", color="#1f77b4", linewidth=2.5, marker="o")
-                ax.plot(x_vals, y_raw, label="real (raw)", color="#ff7f0e", linestyle="--", linewidth=2.5, marker="x")
+                ax.plot(x_vals, y_baseline, label=f"real ({baseline_key})", color="#ff7f0e", linestyle="--", linewidth=2.5, marker="x")
                 
             ax.set_title(f"{scenario['name']}\n{METRIC_LABELS[metric]}", fontsize=10, weight="semibold")
-            if r_idx == 3:
+            if r_idx == len(scenario_keys) - 1:
                 ax.set_xlabel(method["xlabel"], fontsize=10)
             
             ax.grid(True, linestyle="--", alpha=0.6)
@@ -207,14 +287,23 @@ def plot_curves(results, method_key, sweep_points, output_png):
     plt.close()
     print(f"[sweeps] Plots saved to {output_png}")
 
-def generate_mape_markdown_table(results, method_key, sweep_points):
+def generate_mape_markdown_table(
+    results,
+    method_key,
+    sweep_points,
+    *,
+    target_scenarios=None,
+    mape_use_raw=False,
+):
     method = METHODS[method_key]
-    md = f"### MAPE Summary Table for {method_key.replace('_', ' ').title()} Sweep\n\n"
+    pair = "Raw vs HiSim" if mape_use_raw else "Actual vs HiSim"
+    md = f"### {pair} MAPE Summary Table for {method_key.replace('_', ' ').title()} Sweep\n\n"
     
     md += "| Scenario | Metric | " + " | ".join(f"{method['xlabel']}={pt}" for pt in sweep_points) + " | Average MAPE |\n"
     md += "| :--- | :--- | " + " | ".join("---" for _ in sweep_points) + " | :--- |\n"
     
-    for scenario_key in sorted(SCENARIOS.keys()):
+    scenario_keys = list(target_scenarios or sorted(SCENARIOS.keys()))
+    for scenario_key in scenario_keys:
         scenario = SCENARIOS[scenario_key]
         for idx, metric in enumerate(METRIC_KEYS):
             row_prefix = f"**{scenario['name']}**" if idx == 0 else ""
@@ -241,17 +330,105 @@ def generate_mape_markdown_table(results, method_key, sweep_points):
         
     return md
 
+
+def load_pair_mape(run_root: Path, filename: str) -> dict | None:
+    path = run_root / "compare_semantic_two_axis" / filename
+    if not path.exists():
+        return None
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def load_existing_mape_results(method_keys, scenario_keys, sweep_points, *, mape_use_raw: bool) -> dict:
+    results = empty_results()
+    filename = selected_mape_filename(mape_use_raw)
+    for method_key in method_keys:
+        for scenario_key in scenario_keys:
+            for pt in sweep_points:
+                run_root = COMPARE_ROOT / f"sweep_{scenario_key}_{method_key}_point_{pt}"
+                mape = load_pair_mape(run_root, filename)
+                if mape:
+                    results[method_key][scenario_key][str(pt)] = mape
+    return results
+
+
+def results_have_method_data(results, method_key, scenario_keys, sweep_points) -> bool:
+    for scenario_key in scenario_keys:
+        for pt in sweep_points:
+            if results.get(method_key, {}).get(scenario_key, {}).get(str(pt)):
+                return True
+    return False
+
+
+def generate_raw_actual_diagnostic_table(method_key, target_scenarios, sweep_points):
+    method = METHODS[method_key]
+    rows = []
+    for scenario_key in target_scenarios:
+        scenario = SCENARIOS[scenario_key]
+        scenario_rows = []
+        for idx, metric in enumerate(METRIC_KEYS):
+            row_values = []
+            has_value = False
+            for pt in sweep_points:
+                run_root = COMPARE_ROOT / f"sweep_{scenario_key}_{method_key}_point_{pt}"
+                mape = load_pair_mape(run_root, "raw_actual_stdout_mape.json")
+                value = None
+                if mape:
+                    value = (((mape.get("metrics") or {}).get(metric)) or {}).get("mape_percent")
+                if value is None:
+                    row_values.append("`N/A`")
+                else:
+                    has_value = True
+                    row_values.append(f"`{value:.2f}%`")
+            if has_value:
+                row_prefix = f"**{scenario['name']}**" if not scenario_rows else ""
+                metric_label = metric.replace("_ms", "").replace("mean_", "")
+                scenario_rows.append(
+                    f"| {row_prefix} | `{metric_label}` | "
+                    + " | ".join(row_values)
+                    + " |\n"
+                )
+        if scenario_rows:
+            rows.extend(scenario_rows)
+            rows.append("| | | " + " | ".join("" for _ in sweep_points) + " |\n")
+
+    if not rows:
+        return ""
+
+    md = f"### Raw vs Actual Diagnostic MAPE for {method_key.replace('_', ' ').title()} Sweep\n\n"
+    md += "This table is populated only for points that already have raw SGLang data.\n\n"
+    md += "| Scenario | Metric | " + " | ".join(f"{method['xlabel']}={pt}" for pt in sweep_points) + " |\n"
+    md += "| :--- | :--- | " + " | ".join("---" for _ in sweep_points) + " |\n"
+    md += "".join(rows)
+
+    return md + "\n"
+
 def main():
     parser = argparse.ArgumentParser(description="Run sweeps for SGLang/HiSim timing comparison.")
     parser.add_argument("--pilot", action="store_true", help="Run a quick pilot sweep of BATCH_SIZE=[1, 2] on Scenario C only.")
     parser.add_argument("--full", action="store_true", help="Run the full sweep suite.")
+    parser.add_argument("--scenario", type=str, default=None, choices=["a", "b", "c", "d"], help="Scenario to run (a, b, c, or d).")
+    parser.add_argument("--method", type=str, default=None, choices=["single_batch", "rps"], help="Method to run (single_batch or rps).")
+    parser.add_argument("--point", type=int, default=None, help="Sweep point value (e.g. Batch Size or RPS).")
+    parser.add_argument("--MAPE_use_raw", action="store_true", help="Use raw-vs-HiSim MAPE and enable raw collection/reuse. Defaults to actual-vs-HiSim MAPE. Set SKIP_RAW_SGLANG_COLLECT=0 to force raw recollection.")
     args = parser.parse_args()
     
-    if not args.pilot and not args.full:
-        print("Please specify either --pilot or --full.")
+    # Check if single point parameters are specified
+    has_single_point = (args.scenario is not None or args.method is not None or args.point is not None)
+    
+    if not args.pilot and not args.full and not has_single_point:
+        print("Please specify --pilot, --full, or at least one of --scenario/--method/--point.")
         sys.exit(1)
         
-    if args.pilot:
+    if has_single_point:
+        sweep_points = [args.point] if args.point is not None else [1, 2, 4, 8, 16, 24, 32]
+        target_scenarios = [args.scenario] if args.scenario else ["a", "b", "c", "d"]
+        target_methods = [args.method] if args.method else ["single_batch", "rps"]
+        print(f"[sweeps] Running custom sweep: Scenarios={target_scenarios}, Methods={target_methods}, Points={sweep_points}...")
+    elif args.pilot:
         sweep_points = [1, 2]
         target_scenarios = ["c"]
         target_methods = ["single_batch"]
@@ -269,9 +446,9 @@ def main():
             with db_path.open("r") as f:
                 results = json.load(f)
         except Exception:
-            results = {"single_batch": {}, "rps": {}}
+            results = empty_results()
     else:
-        results = {"single_batch": {}, "rps": {}}
+        results = empty_results()
         
     # Initialize keys if missing
     for m in METHODS:
@@ -286,13 +463,30 @@ def main():
     for method_key in target_methods:
         for scenario_key in target_scenarios:
             for pt in sweep_points:
-                # Check if already computed to save time
+                # Check if already computed to save time, and verify output folder and comparison results exist
                 existing = results[method_key][scenario_key].get(str(pt))
-                if existing:
-                    print(f"[sweeps] Skipping Scenario {scenario_key} | Method {method_key} | Point {pt} (Already computed).")
+                run_name = f"sweep_{scenario_key}_{method_key}_point_{pt}"
+                run_root = COMPARE_ROOT / run_name
+                mape_json_path = run_root / "compare_semantic_two_axis" / selected_mape_filename(args.MAPE_use_raw)
+                
+                force_selected_mape = (
+                    args.MAPE_use_raw
+                    and os.environ.get("SKIP_RAW_SGLANG_COLLECT") == "0"
+                )
+                if mape_json_path.exists() and not force_selected_mape:
+                    with mape_json_path.open("r", encoding="utf-8") as f:
+                        results[method_key][scenario_key][str(pt)] = json.load(f)
+                    with db_path.open("w", encoding="utf-8") as f:
+                        json.dump(results, f, indent=2, sort_keys=True)
+                    print(f"[sweeps] Skipping Scenario {scenario_key} | Method {method_key} | Point {pt} (Selected MAPE already exists).")
                     continue
                     
-                run_data = run_pipeline(scenario_key, method_key, pt)
+                run_data = run_pipeline(
+                    scenario_key,
+                    method_key,
+                    pt,
+                    mape_use_raw=args.MAPE_use_raw,
+                )
                 if run_data:
                     results[method_key][scenario_key][str(pt)] = run_data
                     # Save incremental results to prevent data loss
@@ -309,11 +503,28 @@ def main():
         
     # Generate plots and markdown
     md_content = "# Benchmark Sweep Report\n\n"
+    actual_hisim_results = (
+        load_existing_mape_results(
+            target_methods,
+            target_scenarios,
+            sweep_points,
+            mape_use_raw=False,
+        )
+        if args.MAPE_use_raw
+        else None
+    )
     
     for method_key in target_methods:
         png_name = f"{method_key}_sweep.png"
         png_path = SCRIPT_DIR / png_name
-        plot_curves(results, method_key, sweep_points, png_path)
+        plot_curves(
+            results,
+            method_key,
+            sweep_points,
+            png_path,
+            target_scenarios=target_scenarios,
+            mape_use_raw=args.MAPE_use_raw,
+        )
         
         # Copy to artifacts directory so we can render it
         if ARTIFACTS_DIR.exists():
@@ -321,7 +532,44 @@ def main():
             
         md_content += f"## {method_key.replace('_', ' ').title()} Sweep Analysis\n\n"
         md_content += f"![{method_key.title()} Curve Graph]({png_name})\n\n"
-        md_content += generate_mape_markdown_table(results, method_key, sweep_points)
+        md_content += generate_mape_markdown_table(
+            results,
+            method_key,
+            sweep_points,
+            target_scenarios=target_scenarios,
+            mape_use_raw=args.MAPE_use_raw,
+        )
+        md_content += "\n"
+        if args.MAPE_use_raw and actual_hisim_results and results_have_method_data(
+            actual_hisim_results,
+            method_key,
+            target_scenarios,
+            sweep_points,
+        ):
+            actual_png_name = f"{method_key}_actual_hisim_sweep.png"
+            actual_png_path = SCRIPT_DIR / actual_png_name
+            plot_curves(
+                actual_hisim_results,
+                method_key,
+                sweep_points,
+                actual_png_path,
+                target_scenarios=target_scenarios,
+                mape_use_raw=False,
+            )
+            if ARTIFACTS_DIR.exists():
+                shutil.copy(str(actual_png_path), str(ARTIFACTS_DIR / actual_png_name))
+
+            md_content += "### Actual vs HiSim Comparison\n\n"
+            md_content += f"![{method_key.title()} Actual vs HiSim Curve Graph]({actual_png_name})\n\n"
+            md_content += generate_mape_markdown_table(
+                actual_hisim_results,
+                method_key,
+                sweep_points,
+                target_scenarios=target_scenarios,
+                mape_use_raw=False,
+            )
+            md_content += "\n"
+        md_content += generate_raw_actual_diagnostic_table(method_key, target_scenarios, sweep_points)
         md_content += "\n\n---\n\n"
         
     # Write report file

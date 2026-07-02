@@ -190,6 +190,10 @@ class ConfigManager:
             prefill_scale_factor = predictor_config.get("prefill_scale_factor", 1)
             decode_scale_factor = predictor_config.get("decode_scale_factor", 1)
             xgb_model_path = predictor_config.get("xgb_model_path", None)
+            workload_distribution = predictor_config.get(
+                "workload_distribution", "power_law_1.2"
+            )
+            moe_backend = predictor_config.get("moe_backend", None)
             return AIConfiguratorTimePredictor(
                 model,
                 hw=hw,
@@ -199,6 +203,8 @@ class ConfigManager:
                 prefill_scale_factor=prefill_scale_factor,
                 decode_scale_factor=decode_scale_factor,
                 xgb_model_path=xgb_model_path,
+                workload_distribution=workload_distribution,
+                moe_backend=moe_backend,
             )
         else:
             raise ValueError(f"Unknown predictor name: {predictor_config.get('name')}")

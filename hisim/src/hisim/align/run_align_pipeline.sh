@@ -74,6 +74,7 @@ SKIP_RAW_SGLANG_COLLECT="${SKIP_RAW_SGLANG_COLLECT:-0}"
 RAW_SGLANG_WARMUP_REQUESTS="${RAW_SGLANG_WARMUP_REQUESTS:-1}"
 RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP="${RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP:-1}"
 RAW_SGLANG_STREAM="${RAW_SGLANG_STREAM:-1}"
+MAPE_USE_RAW="${MAPE_USE_RAW:-0}"
 HISIM_OFFLINE_EVENT_REPLAY="${HISIM_OFFLINE_EVENT_REPLAY:-0}"
 HISIM_TRACE_MICRO_EVENTS="${HISIM_TRACE_MICRO_EVENTS:-1}"
 DISABLE_OVERLAP_SCHEDULE="${DISABLE_OVERLAP_SCHEDULE:-1}"
@@ -183,6 +184,7 @@ write_run_command() {
     RAW_SGLANG_WARMUP_REQUESTS
     RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP
     RAW_SGLANG_STREAM
+    MAPE_USE_RAW
     HISIM_OFFLINE_EVENT_REPLAY
     HISIM_TRACE_MICRO_EVENTS
     DISABLE_OVERLAP_SCHEDULE
@@ -290,6 +292,7 @@ export HISIM_REPLAY_DURATION_SOURCE
 export RAW_SGLANG_WARMUP_REQUESTS
 export RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP
 export RAW_SGLANG_STREAM
+export MAPE_USE_RAW
 export HISIM_TRACE_MICRO_EVENTS
 export DISABLE_OVERLAP_SCHEDULE
 export DISABLE_CUDA_GRAPH
@@ -325,6 +328,7 @@ echo "[pipeline] RAW_SGLANG_COLLECT=${RAW_SGLANG_COLLECT}"
 echo "[pipeline] RAW_SGLANG_WARMUP_REQUESTS=${RAW_SGLANG_WARMUP_REQUESTS}"
 echo "[pipeline] RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP=${RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP}"
 echo "[pipeline] RAW_SGLANG_STREAM=${RAW_SGLANG_STREAM}"
+echo "[pipeline] MAPE_USE_RAW=${MAPE_USE_RAW}"
 echo "[pipeline] DISABLE_OVERLAP_SCHEDULE=${DISABLE_OVERLAP_SCHEDULE}"
 echo "[pipeline] DISABLE_CUDA_GRAPH=${DISABLE_CUDA_GRAPH}"
 
@@ -379,7 +383,7 @@ if [[ "${SKIP_REPLAY}" != "1" ]]; then
     --replay-duration-source "${HISIM_REPLAY_DURATION_SOURCE}"
   )
   if [[ "${WORKLOAD_MODE}" == "bench" || "${WORKLOAD_MODE}" == "bench_serving" ]]; then
-    HISIM_REPLAY_ARGS+=(--no-clock-project-arrival)
+    HISIM_REPLAY_ARGS+=(--no-clock-project-arrival --no-with-queue-start)
   fi
   if [[ "${HISIM_OFFLINE_EVENT_REPLAY}" == "1" ]]; then
     HISIM_REPLAY_ARGS+=(--offline-event-replay)
@@ -411,12 +415,14 @@ fi
 if [[ -f "${COMPARE_DIR}/stdout_trace_summary_compare.json" ]]; then
   "${PYTHON}" - "${COMPARE_DIR}" <<'PY'
 import json
+import os
 import sys
 from pathlib import Path
 
 compare_dir = Path(sys.argv[1])
 summary_path = compare_dir / "stdout_trace_summary_compare.json"
-mape_path = compare_dir / "raw_hisim_stdout_mape.json"
+mape_name = "raw_hisim_stdout_mape" if os.environ.get("MAPE_USE_RAW") == "1" else "actual_hisim_stdout_mape"
+mape_path = compare_dir / f"{mape_name}.json"
 
 summary = json.loads(summary_path.read_text(encoding="utf-8"))
 mape = json.loads(mape_path.read_text(encoding="utf-8")) if mape_path.exists() else {}
@@ -430,8 +436,10 @@ metric_keys = (
 )
 
 print("[pipeline] stdout summary")
-for name in ("raw", "hisim"):
+for name in ("actual", "raw", "hisim"):
     section = summary.get(name) or {}
+    if not section:
+        continue
     metrics = section.get("stdout_metrics") or {}
     selected = {key: metrics.get(key) for key in metric_keys}
     selected.update(
@@ -445,12 +453,14 @@ for name in ("raw", "hisim"):
     )
     print(f"[pipeline] {name}_stdout_summary=" + json.dumps(selected, sort_keys=True))
 
-print("[pipeline] raw_hisim_mape_percent")
+print(f"[pipeline] {mape_name}_percent")
+baseline = mape.get("baseline")
+prediction = mape.get("prediction")
 for key in metric_keys:
     row = ((mape.get("metrics") or {}).get(key)) or {}
     print(
-        f"[pipeline] {key}: raw={row.get('raw')} "
-        f"hisim={row.get('hisim')} "
+        f"[pipeline] {key}: {baseline}={row.get(baseline)} "
+        f"{prediction}={row.get(prediction)} "
         f"mape_percent={row.get('mape_percent')}"
     )
 print(f"[pipeline] mean_mape_percent={mape.get('mean_mape_percent')}")

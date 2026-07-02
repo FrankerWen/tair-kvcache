@@ -43,14 +43,14 @@ from hisim.utils import get_logger
 
 # Map the common data types to AIConfigurator data types.
 MAP_DTYPE_TO_GEMMQuantMode = {
-    DataType.FP16: GEMMQuantMode.float16,
-    DataType.BF16: GEMMQuantMode.float16,
+    DataType.FP16: GEMMQuantMode.bfloat16,
+    DataType.BF16: GEMMQuantMode.bfloat16,
     DataType.FP8: GEMMQuantMode.fp8_block,
     DataType.INT8: GEMMQuantMode.int8_wo,
     DataType.FP4: GEMMQuantMode.nvfp4,
     DataType.INT4: GEMMQuantMode.int4_wo,
-    DataType.FP16_TENSOR: GEMMQuantMode.float16,
-    DataType.BF16_TENSOR: GEMMQuantMode.float16,
+    DataType.FP16_TENSOR: GEMMQuantMode.bfloat16,
+    DataType.BF16_TENSOR: GEMMQuantMode.bfloat16,
     DataType.FP8_TENSOR: GEMMQuantMode.fp8,
     DataType.INT8_TENSOR: GEMMQuantMode.int8_wo,
     DataType.FP4_TENSOR: GEMMQuantMode.nvfp4,
@@ -58,25 +58,26 @@ MAP_DTYPE_TO_GEMMQuantMode = {
 }
 
 MAP_DTYPE_TO_KVCacheQuantMode = {
-    DataType.FP16: KVCacheQuantMode.float16,
-    DataType.BF16: KVCacheQuantMode.float16,
+    DataType.FP16: KVCacheQuantMode.bfloat16,
+    DataType.BF16: KVCacheQuantMode.bfloat16,
     DataType.FP8: KVCacheQuantMode.fp8,
     DataType.INT8: KVCacheQuantMode.int8,
 }
 
 MAP_DTYPE_TO_FMHAQuantMode = {
-    DataType.FP16: FMHAQuantMode.float16,
-    DataType.BF16: FMHAQuantMode.float16,
+    DataType.FP16: FMHAQuantMode.bfloat16,
+    DataType.BF16: FMHAQuantMode.bfloat16,
     DataType.FP8: FMHAQuantMode.fp8,
 }
 
 MAP_DTYPE_TO_MoEQuantMode = {
-    DataType.FP16: MoEQuantMode.float16,
-    DataType.BF16: MoEQuantMode.float16,
-    DataType.FP8: MoEQuantMode.fp8,
-    DataType.INT8: MoEQuantMode.fp8,
+    DataType.FP16: MoEQuantMode.bfloat16,
+    DataType.BF16: MoEQuantMode.bfloat16,
+    DataType.FP8: MoEQuantMode.fp8_block,
+    DataType.INT8: MoEQuantMode.fp8_block,
     DataType.FP4: MoEQuantMode.nvfp4,
     DataType.INT4: MoEQuantMode.int4_wo,
+    DataType.FP8_TENSOR: MoEQuantMode.fp8_block,
 }
 
 MAP_DTYPE_TO_CommQunatMode = {
@@ -272,29 +273,36 @@ def _parse_decode_bs_range_from_xgb_model_path(
     return lo, hi
 
 
-def get_perf_model(sched_config: SchedulerConfig, model: ModelInfo) -> models.BaseModel:
+def get_perf_model(
+    sched_config: SchedulerConfig,
+    model: ModelInfo,
+    workload_distribution: str = "power_law_1.2",
+    moe_backend: Optional[str] = None,
+) -> models.BaseModel:
     model_config = ModelConfig(
         pp_size=sched_config.pp_size,
         tp_size=sched_config.tp_size,
-        moe_tp_size=sched_config.tp_size,  # FIXME
+        moe_tp_size=max(1, (sched_config.tp_size * sched_config.dp_size) // max(1, sched_config.ep_size)),
         moe_ep_size=sched_config.ep_size,
-        attention_dp_size=sched_config.dp_size,  # FIXME
+        attention_dp_size=sched_config.dp_size,
+        overwrite_num_layers=model.num_hidden_layers if model.num_hidden_layers > 0 else 0,
         gemm_quant_mode=MAP_DTYPE_TO_GEMMQuantMode.get(
-            sched_config.data_type, GEMMQuantMode.float16
+            sched_config.data_type, GEMMQuantMode.bfloat16
         ),
         moe_quant_mode=MAP_DTYPE_TO_MoEQuantMode.get(
-            sched_config.data_type, MoEQuantMode.float16
+            sched_config.data_type, MoEQuantMode.bfloat16
         ),
         kvcache_quant_mode=MAP_DTYPE_TO_KVCacheQuantMode.get(
-            sched_config.kv_cache_data_type, KVCacheQuantMode.float16
+            sched_config.kv_cache_data_type, KVCacheQuantMode.bfloat16
         ),
         fmha_quant_mode=MAP_DTYPE_TO_FMHAQuantMode.get(
-            sched_config.kv_cache_data_type, FMHAQuantMode.float16
+            sched_config.kv_cache_data_type, FMHAQuantMode.bfloat16
         ),
         comm_quant_mode=MAP_DTYPE_TO_CommQunatMode.get(
             sched_config.data_type, CommQuantMode.half
         ),
-        workload_distribution="power_law_1.2",
+        moe_backend=moe_backend,
+        workload_distribution=workload_distribution,
     )
 
     if model.model_type in ["qwen", "qwen2", "qwen3", "llama", "chatglm"]:
@@ -361,7 +369,7 @@ def get_perf_model(sched_config: SchedulerConfig, model: ModelInfo) -> models.Ba
     else:
         raise ValueError(f"Unsupported model type: {model.model_type}")
     return models.get_model(
-        model_name=model.name,
+        model_path=model.model_path or model.name,
         model_config=model_config,
         backend_name=sched_config.backend_name,
     )
@@ -378,6 +386,8 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
         xgb_model_path: Optional[str] = None,
         prefill_scale_factor: float = 1,
         decode_scale_factor: float = 1,
+        workload_distribution: str = "power_law_1.2",
+        moe_backend: Optional[str] = None,
     ):
         super().__init__(model, hw, config)
 
@@ -391,7 +401,7 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
             system=hw.name,
             backend=config.backend_name,
             version=config.backend_version,
-            systems_dir=database_path
+            systems_paths=database_path
             if database_path is not None
             else get_system_config_path(),
         )
@@ -416,7 +426,12 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
         # --- End --- #
 
         self._session = InferenceSession(
-            model=get_perf_model(config, model),
+            model=get_perf_model(
+                config,
+                model,
+                workload_distribution=workload_distribution,
+                moe_backend=moe_backend,
+            ),
             backend=get_backend(self.config.backend_name),
             database=database,
         )

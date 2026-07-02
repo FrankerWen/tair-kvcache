@@ -127,6 +127,44 @@ def actual_overlap_enabled(actual_events: list[dict]) -> bool:
     return False
 
 
+def request_rids(rows: list[dict]) -> set[str]:
+    return {
+        str(row.get("rid"))
+        for row in rows
+        if row.get("rid") is not None
+    }
+
+
+def event_rid_list(row: dict) -> list[str]:
+    if row.get("rid") is not None:
+        return [str(row.get("rid"))]
+    if row.get("rid_list") is not None:
+        return [str(rid) for rid in row.get("rid_list") or [] if rid is not None]
+    requests = row.get("requests") or []
+    if requests and isinstance(requests[0], dict):
+        return [
+            str(req.get("rid", ""))
+            for req in requests
+            if req.get("rid") is not None
+        ]
+    return []
+
+
+def is_primary_rank(row: dict) -> bool:
+    rank = row.get("rank") or {}
+    return (
+        int(rank.get("tp", 0) or 0) == 0
+        and int(rank.get("dp", 0) or 0) == 0
+        and int(rank.get("pp", 0) or 0) == 0
+    )
+
+
+def row_matches_rids(row: dict, include_rids: set[str] | None) -> bool:
+    if include_rids is None:
+        return True
+    return any(rid in include_rids for rid in event_rid_list(row))
+
+
 def write_sim_config(args: argparse.Namespace, out_dir: Path) -> Path:
     config = {
         "platform": {
@@ -162,16 +200,9 @@ def write_offline_event_replay(
     out_dir: Path,
     fallback_latency_s: float,
     duration_overrides_by_index: list[dict] | None = None,
+    include_rids: set[str] | None = None,
 ) -> dict:
-    def event_rid_list(row: dict) -> list[str]:
-        if row.get("rid_list") is not None:
-            return [str(rid) for rid in row.get("rid_list") or []]
-        requests = row.get("requests") or []
-        if requests and isinstance(requests[0], dict):
-            return [str(req.get("rid", "")) for req in requests]
-        return []
-
-    batches = actual_forward_batches(actual_events)
+    batches = actual_forward_batches(actual_events, include_rids=include_rids)
     iteration_rows = []
     cursor = 0.0
     for index, row in enumerate(batches):
@@ -261,11 +292,12 @@ class ForwardOnlyClock:
         base_ts: float,
         fallback_latency_s: float,
         duration_overrides_by_index: list[dict] | None = None,
+        include_rids: set[str] | None = None,
     ) -> None:
         self.base_ts = base_ts
         self.points: list[tuple[float, float]] = []
         cursor = 0.0
-        for index, row in enumerate(actual_forward_batches(actual_events)):
+        for index, row in enumerate(actual_forward_batches(actual_events, include_rids=include_rids)):
             row = apply_replay_duration_override(
                 row,
                 index,
@@ -291,6 +323,141 @@ class ForwardOnlyClock:
             previous_actual = actual
             previous_replay = replay
         return previous_replay + max(rel - previous_actual, 0.0)
+
+
+def _relative_or_projected_ts(
+    ts: float,
+    base_ts: float,
+    clock: ForwardOnlyClock | None,
+) -> float:
+    if clock is not None:
+        return clock.project(ts)
+    return max(ts - base_ts, 0.0)
+
+
+def build_overlap_scheduler_clock_points(
+    actual_events: list[dict],
+    base_ts: float,
+    clock: ForwardOnlyClock | None,
+    include_rids: set[str] | None = None,
+) -> tuple[list[dict], str]:
+    selected_rows = [
+        row
+        for row in actual_events
+        if row.get("event") == "batch_selected"
+        and is_primary_rank(row)
+        and row_matches_rids(row, include_rids)
+        and row.get("ts") is not None
+    ]
+    selected_rows.sort(key=lambda row: float(row.get("ts") or 0.0))
+
+    recv_rows = [
+        row
+        for row in actual_events
+        if row.get("event") == "request_recv"
+        and is_primary_rank(row)
+        and row_matches_rids(row, include_rids)
+        and row.get("ts") is not None
+    ]
+    recv_rows.sort(key=lambda row: float(row.get("ts") or 0.0))
+
+    points = []
+    if selected_rows and recv_rows:
+        recv_index = 0
+        current_recv_ts = None
+        for batch_index, selected in enumerate(selected_rows):
+            selected_ts = float(selected.get("ts") or 0.0)
+            while (
+                recv_index < len(recv_rows)
+                and float(recv_rows[recv_index].get("ts") or 0.0)
+                <= selected_ts + 1e-9
+            ):
+                current_recv_ts = float(recv_rows[recv_index].get("ts") or 0.0)
+                recv_index += 1
+            raw_ts = current_recv_ts if current_recv_ts is not None else selected_ts
+            points.append(
+                {
+                    "batch_index": batch_index,
+                    "cpu_time_s": _relative_or_projected_ts(raw_ts, base_ts, clock),
+                    "raw_ts": raw_ts,
+                }
+            )
+        return points, "request_recv_sampled_by_batch_selected"
+
+    if selected_rows:
+        for batch_index, row in enumerate(selected_rows):
+            raw_ts = float(row.get("ts") or 0.0)
+            points.append(
+                {
+                    "batch_index": batch_index,
+                    "cpu_time_s": _relative_or_projected_ts(raw_ts, base_ts, clock),
+                    "raw_ts": raw_ts,
+                }
+            )
+        return points, "batch_selected"
+
+    for batch_index, row in enumerate(
+        actual_forward_batches(actual_events, include_rids=include_rids)
+    ):
+        raw_ts = float(row.get("start_ts") or row.get("ts") or 0.0)
+        points.append(
+            {
+                "batch_index": batch_index,
+                "cpu_time_s": _relative_or_projected_ts(raw_ts, base_ts, clock),
+                "raw_ts": raw_ts,
+            }
+        )
+    return points, "batch_forward_start"
+
+
+def write_overlap_scheduler_clock(
+    out_dir: Path,
+    actual_events: list[dict],
+    base_ts: float,
+    clock: ForwardOnlyClock | None,
+    include_rids: set[str] | None = None,
+) -> tuple[Path, list[dict], str]:
+    points, source = build_overlap_scheduler_clock_points(
+        actual_events,
+        base_ts=base_ts,
+        clock=clock,
+        include_rids=include_rids,
+    )
+    path = out_dir / "overlap_scheduler_clock.json"
+    payload = {
+        "schema": "hisim_overlap_scheduler_clock.v1",
+        "source": source,
+        "time_domain": "projected_forward_time" if clock is not None else "raw_relative_time",
+        "base_ts": base_ts,
+        "points": points,
+    }
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    return path, points, source
+
+
+def build_request_cpu_visible_times(
+    actual_events: list[dict],
+    base_ts: float,
+    clock: ForwardOnlyClock | None,
+    include_rids: set[str] | None = None,
+) -> dict[str, float]:
+    visible_times: dict[str, float] = {}
+    for row in actual_events:
+        if row.get("event") != "request_recv":
+            continue
+        if not is_primary_rank(row):
+            continue
+        if not row_matches_rids(row, include_rids):
+            continue
+        rid = row.get("rid")
+        if rid is None or row.get("ts") is None:
+            continue
+        raw_ts = float(row.get("ts") or 0.0)
+        visible_time = _relative_or_projected_ts(raw_ts, base_ts, clock)
+        key = str(rid)
+        if key not in visible_times or visible_time < visible_times[key]:
+            visible_times[key] = visible_time
+    return visible_times
 
 
 def load_torch_profile_duration_overrides(
@@ -357,6 +524,7 @@ class JsonlReplayDataset:
         with_queue_start: bool = False,
         output_length_source: str = "requested",
         clock: ForwardOnlyClock | None = None,
+        request_cpu_visible_times: dict[str, float] | None = None,
     ):
         rows = event_log.load_jsonl(path)
         if not rows:
@@ -372,6 +540,14 @@ class JsonlReplayDataset:
                 else raw_created - min_created
             )
             custom_params = {"created_time": created_time}
+            rid = row.get("rid")
+            if rid is not None and request_cpu_visible_times is not None:
+                cpu_visible_time = request_cpu_visible_times.get(str(rid))
+                if cpu_visible_time is not None:
+                    custom_params["cpu_visible_time"] = max(
+                        float(cpu_visible_time),
+                        created_time,
+                    )
             if with_queue_start and row.get("queue_start"):
                 raw_queue_start = float(row["queue_start"])
                 custom_params["queue_start"] = (
@@ -395,7 +571,7 @@ class JsonlReplayDataset:
                     input_length=len(input_ids),
                     output_length=output_length,
                     custom_params=custom_params,
-                    rid=row.get("rid"),
+                    rid=rid,
                 )
             )
 
@@ -425,23 +601,11 @@ def main() -> None:
     os.environ["HISIM_CONFIG_PATH"] = str(sim_config)
 
     actual_events = event_log.load_jsonl(Path(args.actual_dir) / "events.jsonl")
-    
-    # Merge asynchronous CUDA timing events into main batch_forward events
-    cuda_durations_by_index = {}
-    for row in actual_events:
-        if row.get("event") == "batch_forward_cuda_duration":
-            b_idx = row.get("batch_index")
-            if b_idx is not None:
-                cuda_durations_by_index[b_idx] = row
-                
-    for row in actual_events:
-        if row.get("event") == "batch_forward":
-            b_idx = row.get("batch_index")
-            if b_idx is not None and b_idx in cuda_durations_by_index:
-                cuda_row = cuda_durations_by_index[b_idx]
-                if cuda_row.get("duration_cuda_ms") is not None:
-                    row["duration_cuda_ms"] = cuda_row["duration_cuda_ms"]
-                    row["duration_cuda_s"] = cuda_row.get("duration_cuda_s") or (cuda_row["duration_cuda_ms"] / 1000.0)
+    requests_path = Path(args.actual_dir) / "requests.jsonl"
+    if not requests_path.exists():
+        raise FileNotFoundError(f"Missing actual requests dataset: {requests_path}")
+    actual_request_rows = event_log.load_jsonl(requests_path)
+    official_rids = request_rids(actual_request_rows)
 
     duration_overrides_by_index = load_torch_profile_duration_overrides(
         Path(args.actual_dir),
@@ -458,17 +622,21 @@ def main() -> None:
             else args.replay_duration_source
         ),
     )
-    requests_path = Path(args.actual_dir) / "requests.jsonl"
-    if not requests_path.exists():
-        raise FileNotFoundError(f"Missing actual requests dataset: {requests_path}")
+    event_log.write_event(
+        "hisim_replay_official_request_filter",
+        phase="instant",
+        official_request_count=len(actual_request_rows),
+        official_request_rid_count=len(official_rids),
+    )
 
     if args.offline_event_replay:
         metrics = write_offline_event_replay(
             actual_events,
-            event_log.load_jsonl(requests_path),
+            actual_request_rows,
             out_dir,
             args.fallback_latency_s,
             duration_overrides_by_index,
+            include_rids=official_rids,
         )
         print_stdout_summary(out_dir, metrics or {})
         print(json.dumps({"out_dir": str(out_dir), "metrics": metrics}, ensure_ascii=False, indent=2, sort_keys=True))
@@ -480,7 +648,7 @@ def main() -> None:
         hbm_bandwidth_gb=args.hbm_bandwidth_gb,
     )
 
-    replay_batches = actual_forward_batches(actual_events)
+    replay_batches = actual_forward_batches(actual_events, include_rids=official_rids)
     has_cuda_event_durations = any(
         row.get("duration_cuda_s") is not None or row.get("duration_cuda_ms") is not None
         for row in replay_batches
@@ -519,10 +687,12 @@ def main() -> None:
         fallback_s=args.fallback_latency_s,
         duration_overrides_by_index=duration_overrides_by_index,
         host_overhead_s=host_overhead_s,
+        include_rids=official_rids,
     )
     patch_hisim_mock_allocators()
     replay_enable_overlap = actual_overlap_enabled(actual_events)
     os.environ["HISIM_SGLANG_REPLAY_ENABLE_OVERLAP"] = "1" if replay_enable_overlap else "0"
+    os.environ.pop("HISIM_OVERLAP_SCHEDULER_CLOCK_PATH", None)
     event_log.write_event(
         "hisim_replay_overlap_config",
         phase="instant",
@@ -550,7 +720,6 @@ def main() -> None:
         disable_overlap_schedule=not replay_enable_overlap,
     )
     event_log.write_event("hisim_replay_server_args_end", phase="instant")
-    actual_request_rows = event_log.load_jsonl(requests_path)
     time_field = "created_time" if "created_time" in actual_request_rows[0] else "timestamp"
     min_created = min(float(row.get(time_field, 0.0) or 0.0) for row in actual_request_rows)
     replay_clock = ForwardOnlyClock(
@@ -558,6 +727,7 @@ def main() -> None:
         base_ts=min_created,
         fallback_latency_s=args.fallback_latency_s,
         duration_overrides_by_index=duration_overrides_by_index,
+        include_rids=official_rids,
     )
     event_log.write_event(
         "hisim_replay_forward_only_clock",
@@ -565,11 +735,62 @@ def main() -> None:
         total_forward_s=replay_clock.total_forward_s,
         point_count=len(replay_clock.points),
     )
+    scheduler_clock_path = None
+    scheduler_clock_points = []
+    scheduler_clock_source = None
+    request_cpu_visible_times: dict[str, float] | None = None
+    if replay_enable_overlap:
+        scheduler_projection_clock = None if args.no_clock_project_arrival else replay_clock
+        (
+            scheduler_clock_path,
+            scheduler_clock_points,
+            scheduler_clock_source,
+        ) = write_overlap_scheduler_clock(
+            out_dir,
+            actual_events,
+            base_ts=min_created,
+            clock=scheduler_projection_clock,
+            include_rids=official_rids,
+        )
+        request_cpu_visible_times = build_request_cpu_visible_times(
+            actual_events,
+            base_ts=min_created,
+            clock=scheduler_projection_clock,
+            include_rids=official_rids,
+        )
+        if scheduler_clock_points:
+            os.environ["HISIM_OVERLAP_SCHEDULER_CLOCK_PATH"] = str(scheduler_clock_path)
+    event_log.write_event(
+        "hisim_replay_overlap_scheduler_clock_config",
+        phase="instant",
+        enabled=bool(replay_enable_overlap and scheduler_clock_points),
+        path=str(scheduler_clock_path) if scheduler_clock_path is not None else None,
+        point_count=len(scheduler_clock_points),
+        source=scheduler_clock_source,
+        time_domain=(
+            "raw_relative_time"
+            if args.no_clock_project_arrival
+            else "projected_forward_time"
+        ),
+    )
+    event_log.write_event(
+        "hisim_replay_overlap_request_visibility_config",
+        phase="instant",
+        enabled=bool(replay_enable_overlap and request_cpu_visible_times),
+        point_count=0 if request_cpu_visible_times is None else len(request_cpu_visible_times),
+        source="request_recv" if request_cpu_visible_times else None,
+        time_domain=(
+            "raw_relative_time"
+            if args.no_clock_project_arrival
+            else "projected_forward_time"
+        ),
+    )
     dataset = JsonlReplayDataset(
         requests_path,
         with_queue_start=args.with_queue_start,
         output_length_source=args.replay_output_length_source,
         clock=None if args.no_clock_project_arrival else replay_clock,
+        request_cpu_visible_times=request_cpu_visible_times,
     )
     event_log.write_event("hisim_replay_runner_init_begin", phase="instant")
     runner = SGLangBenchmarkRunner(server_args=server_args)

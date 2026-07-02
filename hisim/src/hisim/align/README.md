@@ -19,14 +19,36 @@ HiSim 是针对 SGLang (SRT) 引擎的性能仿真器。它通过 **“混合劫
 5. **存储 IO 模拟的简化**：
    真实 SGLang 中的 HiCache 备份和预取由真实的异步后台线程和实际磁盘 IO 吞吐决定。HiSim 中将其置空，并代之以基于静态吞吐带宽公式的预估，这与物理并发环境下的 IO 重叠时间存在偏差。
 
----
+### 自动化对齐评估入口与调用链
 
-入口顺序：
+为了系统评估不同 Batch Size 或 RPS 条件下的对齐表现，我们提供了多层级的测试工具，其调用链如下：
 
-0. `run_align_pipeline.sh`：一键串起 actual collect、HiSim replay 和最新 semantic/two-axis compare。
-1. `run_sglang_collect.sh`：准备浅层 DeepSeek 配置，启动启用 internal HiSim TraceSink 的真实 SGLang，打随机请求，采集 actual trace。
-2. `run_hisim_replay.py`：读取 actual 请求和 batch latency，用 hisim 回放。
-3. `compare_traces.py`：生成 batch diff、semantic diff 和 Perfetto/Chrome trace JSON。
+```mermaid
+graph TD
+    A[run_sweeps.py] -->|指定场景与测试点| B[run_align_pipeline.sh]
+    B -->|1. 收集 Actual Trace| C[run_sglang_collect.sh]
+    B -->|2. 可选: 收集 Raw 基线| D[run_raw_sglang_collect.sh]
+    B -->|3. HiSim 回放模拟| E[run_hisim_replay.py]
+    B -->|4. 数据比对与 Trace 合并| F[compare_traces.py]
+```
+
+#### 脚本职责与调用链详情：
+
+1. **`run_sweeps.py` (最高层级 Sweep 运行器)**：
+   * **职责**：自动运行多维度、多测试点的对齐扫描，并最终生成对齐曲线图（如 `single_batch_sweep.png`、`rps_sweep.png`）和 Markdown 评估报告。
+   * **使用方法**：
+     * 运行极简 pilot 扫描：`python run_sweeps.py --pilot`
+     * 运行完整 sweeps 扫描：`python run_sweeps.py --full`
+     * 运行特定点（例如跑 RPS 模式下的场景 a，请求速率为 1）：`python run_sweeps.py --method rps --scenario a --point 1`
+   * **下级调用**：对每一个扫描点，该脚本都会拼装对应的环境变量（如 `WORKLOAD_MODE`、`REQUEST_RATE` 等）并调用底层的 `run_align_pipeline.sh`。
+
+2. **`run_align_pipeline.sh` (核心工作流编排器)**：
+   * **职责**：一键串起实际数据收集、模拟回放以及数据对比的完整单点流程。
+   * **下级调用**：
+     * **`run_sglang_collect.sh`**：启动启用内部 HiSim TraceSink 的真实 SGLang 服务，调用客户端发送测试请求，并采集 `actual` trace (`events.jsonl` 和 `requests.jsonl`)。
+     * **`run_raw_sglang_collect.sh`** (可选)：在 `RAW_SGLANG_COLLECT=1` 且 `SKIP_RAW_SGLANG_COLLECT=0` 时执行，启动无 TraceSink 的原版 SGLang，并运行 `sglang.bench_serving` 进行基准测试。其客户端最终会自动重构并输出包含 token 级时间戳的 `raw_events.jsonl` 文件。
+     * **`run_hisim_replay.py`**：读取 `actual` 侧采集的请求与 Batch Latency，在 HiSim 模拟器上进行回放，并将模拟事件记录在 `hisim_real/` 目录。
+     * **`compare_traces.py`**：执行 actual、hisim 以及 raw（若有）的语义对比（`semantic_compare`）、可用 KVCache 水位线对齐（`resource_timeline`）、计算各项指标的 MAPE 误差，并合并输出可视化 Trace 文件 `combined_trace.json`（可用 Perfetto/Chrome tracing 载入）。
 
 详细计划和实验记录见本目录 `PLAN.md`。
 

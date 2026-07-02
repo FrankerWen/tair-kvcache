@@ -50,6 +50,43 @@ def _replay_overlap_enabled() -> bool:
     return _env_flag("HISIM_SGLANG_REPLAY_ENABLE_OVERLAP", "0")
 
 
+def _replay_overlap_configured() -> bool:
+    return os.getenv("HISIM_SGLANG_REPLAY_ENABLE_OVERLAP") is not None
+
+
+def _load_overlap_scheduler_clock_points() -> list[float]:
+    path = os.getenv("HISIM_OVERLAP_SCHEDULER_CLOCK_PATH")
+    if not path:
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        raw_points = payload.get("points") if isinstance(payload, dict) else payload
+        if not isinstance(raw_points, list):
+            logger.warning(
+                f"Invalid overlap scheduler clock file format: {path}"
+            )
+            return []
+        indexed_points = []
+        for index, item in enumerate(raw_points):
+            if isinstance(item, dict):
+                batch_index = int(item.get("batch_index", index) or index)
+                cpu_time = item.get("cpu_time_s")
+            else:
+                batch_index = index
+                cpu_time = item
+            if cpu_time is None:
+                continue
+            indexed_points.append((batch_index, max(float(cpu_time), 0.0)))
+        indexed_points.sort(key=lambda item: item[0])
+        return [point for _, point in indexed_points]
+    except Exception as e:
+        logger.warning(
+            f"Failed to load overlap scheduler clock points from {path}: {e}"
+        )
+        return []
+
+
 class C_EngineHook(BaseHook):
     HOOK_CLASS_NAME = "Engine"
     HOOK_MODULE_NAME = "sglang.srt.entrypoints.engine"
@@ -584,6 +621,12 @@ class C_SchedulerHook(BaseHook):
     HISIM_BATCH_META: dict = {}
 
     OVERLAP_SCHEDULE: bool = False
+    CPU_CLOCK_ENABLED: bool = False
+    CPU_CLOCK_POINTS: list[float] = []
+    CPU_CLOCK_INDEX: int = 0
+    CPU_CLOCK: float = 0.0
+    CPU_CLOCK_SOURCE: str = "disabled"
+    CPU_CLOCK_HORIZON: float = 0.0
 
     SIM_MODE = MockSimulationMode(Envs.simulation_mode())
     OFFLINE_RECV_ALL_REQUEST: bool = False
@@ -592,6 +635,73 @@ class C_SchedulerHook(BaseHook):
     ] = []  # tuple(created time, salt, request)
 
     SCHEDULE_REQ_STATS = []
+
+
+    @classmethod
+    def reset_cpu_clock(cls):
+        cls.CPU_CLOCK_ENABLED = False
+        cls.CPU_CLOCK_POINTS = []
+        cls.CPU_CLOCK_INDEX = 0
+        cls.CPU_CLOCK = 0.0
+        cls.CPU_CLOCK_SOURCE = "disabled"
+        cls.CPU_CLOCK_HORIZON = 0.0
+
+    @classmethod
+    def configure_cpu_clock(cls):
+        cls.CPU_CLOCK_POINTS = _load_overlap_scheduler_clock_points()
+        cls.CPU_CLOCK_ENABLED = bool(cls.OVERLAP_SCHEDULE)
+        cls.CPU_CLOCK_INDEX = 0
+        cls.CPU_CLOCK = 0.0
+        cls.CPU_CLOCK_HORIZON = 0.0
+        if not cls.CPU_CLOCK_ENABLED:
+            cls.CPU_CLOCK_SOURCE = "disabled"
+        elif cls.CPU_CLOCK_POINTS:
+            cls.CPU_CLOCK_SOURCE = "trace"
+            logger.info(
+                "Loaded overlap scheduler CPU clock points: "
+                f"{len(cls.CPU_CLOCK_POINTS)}"
+            )
+        else:
+            cls.CPU_CLOCK_SOURCE = "arrival"
+            logger.info(
+                "Overlap scheduler CPU clock enabled without trace guidance; "
+                "using request arrival timestamps bounded by the simulated "
+                "scheduler horizon for request visibility."
+            )
+
+    @classmethod
+    def request_enqueue_time(cls, sim_params: dict) -> float:
+        if cls.OVERLAP_SCHEDULE and cls.CPU_CLOCK_ENABLED:
+            return float(
+                sim_params.get("cpu_visible_time", sim_params["created_time"])
+            )
+        enqueue_time = sim_params.get("queue_start")
+        if enqueue_time is None:
+            enqueue_time = sim_params["created_time"]
+        return float(enqueue_time)
+
+    @classmethod
+    def sync_cpu_clock_for_recv(cls):
+        if not (cls.OVERLAP_SCHEDULE and cls.CPU_CLOCK_ENABLED):
+            return StateManager.get_global_clock()
+        if len(cls.CPU_CLOCK_POINTS) == 0:
+            cls.CPU_CLOCK = max(
+                cls.CPU_CLOCK,
+                StateManager.get_global_clock(),
+                cls.CPU_CLOCK_HORIZON,
+            )
+            return cls.CPU_CLOCK
+        iteration = max(StateManager.get_iteration(), 0)
+        index = min(iteration, len(cls.CPU_CLOCK_POINTS) - 1)
+        cls.CPU_CLOCK_INDEX = index
+        cls.CPU_CLOCK = max(cls.CPU_CLOCK, cls.CPU_CLOCK_POINTS[index])
+        return cls.CPU_CLOCK
+
+    @classmethod
+    def current_queue_clock(cls):
+        if cls.OVERLAP_SCHEDULE and cls.CPU_CLOCK_ENABLED:
+            return cls.CPU_CLOCK
+        return StateManager.get_global_clock()
 
 
     @classmethod
@@ -605,7 +715,7 @@ class C_SchedulerHook(BaseHook):
         original_event_loop_overlap = target.event_loop_overlap
 
         def override_event_loop_overlap(self, *args, **kwargs):
-            if _replay_overlap_enabled():
+            if C_SchedulerHook.OVERLAP_SCHEDULE:
                 return original_event_loop_overlap(self, *args, **kwargs)
             # Keep the legacy simplified simulation path for explicit serial replay.
             return original_event_loop_normal(self, *args, **kwargs)
@@ -614,11 +724,18 @@ class C_SchedulerHook(BaseHook):
             server_args = get_obj_from_args(
                 "sglang.srt.server_args.ServerArgs", *args, **kwargs
             )
-            if not _replay_overlap_enabled():
+            if _replay_overlap_configured():
+                # Replay sets this env explicitly so old replay commands remain
+                # deterministic. Plain HiSim simulation respects ServerArgs.
                 setattr(server_args, "disable_overlap_schedule", True)
+                if _replay_overlap_enabled():
+                    setattr(server_args, "disable_overlap_schedule", False)
             C_SchedulerHook.OVERLAP_SCHEDULE = not getattr(
                 server_args, "disable_overlap_schedule", False
             )
+            C_SchedulerHook.reset_cpu_clock()
+            if C_SchedulerHook.OVERLAP_SCHEDULE:
+                C_SchedulerHook.configure_cpu_clock()
             logger.debug(
                 f"Overlap schedule simulation mode: {C_SchedulerHook.OVERLAP_SCHEDULE}."
             )
@@ -654,6 +771,8 @@ class C_SchedulerHook(BaseHook):
 
         def wrapped_recv_requests(self, *args, **kwargs) -> list:
             recv_reqs = []
+            if C_SchedulerHook.SIM_MODE == MockSimulationMode.OFFLINE:
+                C_SchedulerHook.sync_cpu_clock_for_recv()
 
             if C_SchedulerHook.SIM_MODE == MockSimulationMode.BLOCKING:
                 recv_reqs.extend(original_recv_requests(self, *args, **kwargs))
@@ -692,9 +811,7 @@ class C_SchedulerHook(BaseHook):
                                 "Add request to waiting queue with custom queue start timestamp."
                             )
 
-                        enqueue_time = sim_params.get("queue_start")
-                        if enqueue_time is None:
-                            enqueue_time = sim_params["created_time"]
+                        enqueue_time = C_SchedulerHook.request_enqueue_time(sim_params)
                         C_SchedulerHook.FUTURE_QUEUE.append(
                             (
                                 enqueue_time,
@@ -737,9 +854,7 @@ class C_SchedulerHook(BaseHook):
                     for req in gen_requests:
                         if req.sampling_params.custom_params and "simulation" in req.sampling_params.custom_params:
                             sim_params = req.sampling_params.custom_params["simulation"]
-                            enqueue_time = sim_params.get("queue_start")
-                            if enqueue_time is None:
-                                enqueue_time = sim_params["created_time"]
+                            enqueue_time = C_SchedulerHook.request_enqueue_time(sim_params)
                             heapq.heappush(C_SchedulerHook.FUTURE_QUEUE, (enqueue_time, time.time_ns(), req))
                         else:
                             recv_reqs.append(req)
@@ -747,7 +862,7 @@ class C_SchedulerHook(BaseHook):
                     recv_reqs.extend(extra_requests)
 
                 # Process the arrived requests only after all requests have been added to the future queue
-                current_timestamp = StateManager.get_global_clock()
+                current_timestamp = C_SchedulerHook.current_queue_clock()
                 while (
                     C_SchedulerHook.OFFLINE_RECV_ALL_REQUEST
                     and len(C_SchedulerHook.FUTURE_QUEUE) > 0
@@ -784,9 +899,15 @@ class C_SchedulerHook(BaseHook):
                         req_stats.last_event_time = req_stats.created_time
                         # Align with the real queue start timestamp if queue_start is not None. For debugging only.
                         queue_start = simulation_args.get("queue_start")
-                        if queue_start is not None:
+                        if (
+                            queue_start is not None
+                            and not (
+                                C_SchedulerHook.OVERLAP_SCHEDULE
+                                and C_SchedulerHook.CPU_CLOCK_ENABLED
+                            )
+                        ):
                             StateManager.set_global_clock(queue_start)
-                        req_stats.queue_start = StateManager.get_global_clock()
+                        req_stats.queue_start = C_SchedulerHook.current_queue_clock()
 
             if recv_reqs and C_SchedulerHook.LAST_CPU_TS == 0:
                 C_SchedulerHook.LAST_CPU_TS = time.time()
@@ -829,7 +950,7 @@ class C_SchedulerHook(BaseHook):
                         if C_SchedulerHook.SIM_MODE == MockSimulationMode.BLOCKING:
                             req_stats.queue_end = now
                         else:
-                            req_stats.queue_end = StateManager.get_global_clock()
+                            req_stats.queue_end = C_SchedulerHook.current_queue_clock()
                     else:
                         # Chunked request
                         pass
@@ -843,7 +964,16 @@ class C_SchedulerHook(BaseHook):
                     and len(self.running_batch.reqs) == 0
                 ):
                     next_created_time, _, req = C_SchedulerHook.FUTURE_QUEUE[0]
-                    StateManager.set_global_clock(next_created_time + 1e-6)
+                    if (
+                        C_SchedulerHook.OVERLAP_SCHEDULE
+                        and C_SchedulerHook.CPU_CLOCK_ENABLED
+                    ):
+                        C_SchedulerHook.CPU_CLOCK = max(
+                            C_SchedulerHook.CPU_CLOCK,
+                            next_created_time + 1e-6,
+                        )
+                    else:
+                        StateManager.set_global_clock(next_created_time + 1e-6)
             logger.debug(
                 f"Get new batch prefill: global iteration={StateManager.get_iteration()}, "
                 f"new batch={new_batch.batch_size() if new_batch is not None else 0}, "
@@ -912,6 +1042,10 @@ class C_SchedulerHook(BaseHook):
                             getattr(req, "rid", "") for req in batch.reqs
                         ],
                         "request_info": hisim_batch.request_info(),
+                        "scheduler_cpu_clock": C_SchedulerHook.CPU_CLOCK,
+                        "scheduler_cpu_clock_index": C_SchedulerHook.CPU_CLOCK_INDEX,
+                        "scheduler_cpu_clock_enabled": C_SchedulerHook.CPU_CLOCK_ENABLED,
+                        "scheduler_cpu_clock_source": C_SchedulerHook.CPU_CLOCK_SOURCE,
                     }
                     C_SchedulerHook.HISIM_BATCH_META = batch_meta
 
@@ -926,6 +1060,18 @@ class C_SchedulerHook(BaseHook):
                         forward_latency = predicted_latency
 
                     StateManager.set_current_inference_dur(forward_latency)
+                    if (
+                        C_SchedulerHook.OVERLAP_SCHEDULE
+                        and C_SchedulerHook.CPU_CLOCK_ENABLED
+                        and not C_SchedulerHook.CPU_CLOCK_POINTS
+                    ):
+                        gpu_horizon_base = max(
+                            C_SchedulerHook.CPU_CLOCK_HORIZON,
+                            StateManager.get_global_clock(),
+                        )
+                        C_SchedulerHook.CPU_CLOCK_HORIZON = (
+                            gpu_horizon_base + max(forward_latency, 0.0)
+                        )
 
                 C_SchedulerHook.HISIM_BATCH = hisim_batch
                 try:
@@ -952,8 +1098,31 @@ class C_SchedulerHook(BaseHook):
                     if result is not None and hasattr(result, "hisim_forward_latency")
                     else StateManager.get_current_inference_dur()
                 )
+                batch_meta = (
+                    getattr(result, "hisim_batch_meta")
+                    if result is not None and hasattr(result, "hisim_batch_meta")
+                    else C_SchedulerHook.HISIM_BATCH_META
+                )
+                gpu_clock_before_batch = StateManager.get_global_clock()
+                gpu_clock_clamped_to_cpu_clock = False
 
                 if C_SchedulerHook.OVERLAP_SCHEDULE:
+                    if C_SchedulerHook.CPU_CLOCK_ENABLED:
+                        scheduler_cpu_clock = batch_meta.get(
+                            "scheduler_cpu_clock",
+                            C_SchedulerHook.CPU_CLOCK,
+                        )
+                        try:
+                            scheduler_cpu_clock = float(scheduler_cpu_clock)
+                        except Exception:
+                            scheduler_cpu_clock = None
+                        if (
+                            scheduler_cpu_clock is not None
+                            and scheduler_cpu_clock
+                            > StateManager.get_global_clock() + 1e-12
+                        ):
+                            StateManager.set_global_clock(scheduler_cpu_clock)
+                            gpu_clock_clamped_to_cpu_clock = True
                     StateManager.step_global_clock(
                         max(
                             hicache_l2_load_dur - StateManager.get_last_inference_dur(),
@@ -964,6 +1133,19 @@ class C_SchedulerHook(BaseHook):
                     request_response_time = (
                         StateManager.get_global_clock() + hicache_l2_backup_dur
                     )
+                    if (
+                        C_SchedulerHook.CPU_CLOCK_ENABLED
+                        and not C_SchedulerHook.CPU_CLOCK_POINTS
+                    ):
+                        C_SchedulerHook.CPU_CLOCK = max(
+                            C_SchedulerHook.CPU_CLOCK,
+                            StateManager.get_global_clock(),
+                        )
+                        if (
+                            C_SchedulerHook.CPU_CLOCK_HORIZON
+                            <= StateManager.get_global_clock() + 1e-9
+                        ):
+                            C_SchedulerHook.CPU_CLOCK_HORIZON = 0.0
                 else:
                     StateManager.step_global_clock(
                         hicache_l2_load_dur
@@ -983,11 +1165,6 @@ class C_SchedulerHook(BaseHook):
                         req_stats.last_event_time = request_response_time
                         sim_finish_times[req.rid] = request_response_time
 
-                batch_meta = (
-                    getattr(result, "hisim_batch_meta")
-                    if result is not None and hasattr(result, "hisim_batch_meta")
-                    else C_SchedulerHook.HISIM_BATCH_META
-                )
                 batch_request_info = (
                     getattr(result, "hisim_batch_request_info")
                     if result is not None and hasattr(result, "hisim_batch_request_info")
@@ -1005,6 +1182,9 @@ class C_SchedulerHook(BaseHook):
                         "forward_latency": current_inference_dur,
                         "l2_load_latency": hicache_l2_load_dur,
                         "l2_backup_latency": hicache_l2_backup_dur,
+                        "gpu_clock_before_batch": gpu_clock_before_batch,
+                        "gpu_clock_after_batch": StateManager.get_global_clock(),
+                        "gpu_clock_clamped_to_cpu_clock": gpu_clock_clamped_to_cpu_clock,
                     }
                 )
 
@@ -1099,9 +1279,14 @@ class C_SchedulerHook(BaseHook):
             C_SchedulerHook.REQUEST_STATS.clear()
             C_SchedulerHook.ITERATION_STATS.clear()
             C_SchedulerHook.HISIM_BATCH_META = {}
+            C_SchedulerHook.HISIM_BATCH = None
             C_SchedulerHook.LAST_CPU_TS = 0
             C_SchedulerHook.LAST_FLUSH_TS = time.time()
             C_SchedulerHook.OFFLINE_RECV_ALL_REQUEST = False
+            C_SchedulerHook.FUTURE_QUEUE.clear()
+            C_SchedulerHook.reset_cpu_clock()
+            if C_SchedulerHook.OVERLAP_SCHEDULE:
+                C_SchedulerHook.configure_cpu_clock()
 
             ProfileReqOutput = getattr(
                 importlib.import_module("sglang.srt.managers.io_struct"),

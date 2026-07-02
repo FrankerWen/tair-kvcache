@@ -73,6 +73,10 @@ def _replay_overlap_enabled() -> bool:
     return _env_flag("HISIM_SGLANG_REPLAY_ENABLE_OVERLAP", "0")
 
 
+def _replay_overlap_configured() -> bool:
+    return os.getenv("HISIM_SGLANG_REPLAY_ENABLE_OVERLAP") is not None
+
+
 def _cuda_device_count() -> int:
     try:
         if torch.cuda.is_available():
@@ -306,7 +310,8 @@ def _normalize_minimal_replay_args(server_args: ServerArgs) -> None:
     if not _minimal_replay_enabled():
         return
 
-    server_args.disable_overlap_schedule = not _replay_overlap_enabled()
+    if _replay_overlap_configured():
+        server_args.disable_overlap_schedule = not _replay_overlap_enabled()
 
     if getattr(server_args, "device", None) != "cuda":
         return
@@ -421,6 +426,10 @@ class SGLangBenchmarkRunner(BaseBenchmarkRunner):
                 "total_request": len(dataset),  # include the warmup requests.
                 "created_time": created_time,
             }
+            if req.custom_params.get("cpu_visible_time") is not None:
+                simulation_params["cpu_visible_time"] = req.custom_params.get(
+                    "cpu_visible_time"
+                )
             if with_queue_start:
                 simulation_params["queue_start"] = req.custom_params.get("queue_start")
 

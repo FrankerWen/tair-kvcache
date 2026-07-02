@@ -156,11 +156,33 @@ def is_primary_rank(row: dict[str, Any]) -> bool:
 
 def extract_rid_list(row: dict[str, Any]) -> list[str]:
     if row.get("rid_list") is not None:
-        return [str(rid) for rid in row.get("rid_list") or []]
+        return [str(rid) for rid in row.get("rid_list") or [] if rid is not None]
     requests = row.get("requests") or []
     if requests and isinstance(requests[0], dict):
-        return [str(req.get("rid", "")) for req in requests]
+        return [
+            str(req.get("rid", ""))
+            for req in requests
+            if req.get("rid") is not None
+        ]
     return []
+
+
+def row_matches_rids(row: dict[str, Any], include_rids: set[str] | None) -> bool:
+    if include_rids is None:
+        return True
+    return any(rid in include_rids for rid in extract_rid_list(row))
+
+
+def load_actual_request_rids(actual_dir: Path) -> set[str] | None:
+    path = actual_dir / "requests.jsonl"
+    if not path.exists():
+        return None
+    rids = {
+        str(row.get("rid"))
+        for row in event_log.load_jsonl(path)
+        if row.get("rid") is not None
+    }
+    return rids or None
 
 
 def extract_request_info(row: dict[str, Any]) -> list[list[int]]:
@@ -371,19 +393,28 @@ def actual_scheduler_projection_args(projection: dict[str, Any] | None) -> dict[
     return dict(projection or {})
 
 
-def merge_actual_cuda_duration_updates(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    updates: dict[int, dict[str, Any]] = {}
+def row_batch_id(row: dict[str, Any]) -> int:
+    try:
+        return int(row.get("batch_id") or 0)
+    except Exception:
+        return 0
+
+
+def merge_actual_cuda_duration_updates(
+    events: list[dict[str, Any]],
+    include_rids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    updates: dict[int, list[dict[str, Any]]] = {}
     for row in events:
         if row.get("event") != "batch_forward_cuda_duration":
             continue
         if not is_primary_rank(row):
             continue
-        try:
-            batch_id = int(row.get("batch_id") or 0)
-        except Exception:
-            batch_id = 0
+        if not row_matches_rids(row, include_rids):
+            continue
+        batch_id = row_batch_id(row)
         if batch_id:
-            updates[batch_id] = row
+            updates.setdefault(batch_id, []).append(row)
 
     merged_rows = []
     for row in events:
@@ -393,12 +424,33 @@ def merge_actual_cuda_duration_updates(events: list[dict[str, Any]]) -> list[dic
             and is_primary_rank(row)
         ):
             continue
+        if not row_matches_rids(row, include_rids):
+            continue
         merged = dict(row)
-        try:
-            batch_id = int(row.get("batch_id") or 0)
-        except Exception:
-            batch_id = 0
-        update = updates.get(batch_id)
+        batch_id = row_batch_id(row)
+        candidates = updates.get(batch_id) or []
+        update = None
+        if candidates:
+            row_rids = set(extract_rid_list(row))
+            matching = [
+                candidate
+                for candidate in candidates
+                if set(extract_rid_list(candidate)) == row_rids
+            ]
+            if not matching and row_rids:
+                matching = [
+                    candidate
+                    for candidate in candidates
+                    if row_rids.intersection(extract_rid_list(candidate))
+                ]
+            update_pool = matching or candidates
+            row_ts = float(row.get("end_ts") or row.get("ts") or 0.0)
+            update = min(
+                update_pool,
+                key=lambda candidate: abs(
+                    float(candidate.get("ts") or candidate.get("end_ts") or 0.0) - row_ts
+                ),
+            )
         if update:
             for key in (
                 "duration_cuda_s",
@@ -431,7 +483,8 @@ def merge_actual_cuda_duration_updates(events: list[dict[str, Any]]) -> list[dic
 
 def normalize_actual_batches(actual_dir: Path) -> list[dict[str, Any]]:
     events = event_log.load_jsonl(actual_dir / "events.jsonl")
-    batches = merge_actual_cuda_duration_updates(events)
+    include_rids = load_actual_request_rids(actual_dir)
+    batches = merge_actual_cuda_duration_updates(events, include_rids=include_rids)
     out = []
     for idx, row in enumerate(sorted(batches, key=lambda r: (r.get("start_ts", r.get("ts", 0)), r.get("batch_id", 0)))):
         request_info = extract_request_info(row)
@@ -482,10 +535,12 @@ def normalize_actual_batches(actual_dir: Path) -> list[dict[str, Any]]:
 
 def normalize_actual_selected_batches(actual_dir: Path) -> list[dict[str, Any]]:
     events = event_log.load_jsonl(actual_dir / "events.jsonl")
+    include_rids = load_actual_request_rids(actual_dir)
     rows = [
         row
         for row in events
         if row.get("event") == "batch_selected" and is_primary_rank(row)
+        and row_matches_rids(row, include_rids)
     ]
     out = []
     for idx, row in enumerate(sorted(rows, key=lambda r: (r.get("ts", 0), r.get("batch_id", 0)))):
@@ -515,6 +570,19 @@ def normalize_actual_selected_batches(actual_dir: Path) -> list[dict[str, Any]]:
 
 
 def normalize_hisim_batches(hisim_dir: Path) -> list[dict[str, Any]]:
+    """Build per-batch wall-clock projection from iteration.jsonl.
+
+    Projection priority for each batch's start_s / end_s:
+      1. ``gpu_clock_after_batch`` present: ``end_s = gpu_clock_after_batch``,
+         ``start_s = end_s - duration_s``. Idle gaps between batches are
+         preserved (no busy-time cursor compression).
+      2. ``start_time`` / ``end_time`` present (legacy format): use directly.
+      3. Fallback: accumulate a busy-time cursor (original behavior).
+
+    The last batch's ``end_s`` is aligned to ``max(last_event_time)`` from
+    ``request.jsonl`` so that the batch-forward span matches the request
+    lifecycle span.
+    """
     rows = event_log.load_jsonl(hisim_dir / "iteration.jsonl")
     replay_batches_by_index: dict[int, dict[str, Any]] = {}
     replay_batches_path = hisim_dir / "trace_replay_batches.json"
@@ -527,7 +595,9 @@ def normalize_hisim_batches(hisim_dir: Path) -> list[dict[str, Any]]:
         except Exception:
             replay_batches_by_index = {}
     out = []
-    cursor = 0.0
+    cursor = 0.0  # busy-time cursor fallback
+    has_gpu_clock = any(row.get("gpu_clock_after_batch") not in (None, 0) for row in rows)
+    has_legacy_ts = any(row.get("start_time") is not None for row in rows)
     for idx, row in enumerate(rows):
         raw = dict(row)
         replay_row = replay_batches_by_index.get(idx) or {}
@@ -540,28 +610,94 @@ def normalize_hisim_batches(hisim_dir: Path) -> list[dict[str, Any]]:
         l2_load = float(row.get("l2_load_latency") or 0)
         l2_backup = float(row.get("l2_backup_latency") or 0)
         duration = forward + l2_load + l2_backup
-        out.append(
-            {
-                "index": idx,
-                "batch_index": int(row.get("batch_index", row.get("iteration", idx)) or 0),
-                "source": "hisim",
-                "mode": row.get("mode") or infer_mode(request_info),
-                "rank": normalize_rank(row.get("rank")),
-                "rid_list": extract_rid_list(row),
-                "request_info": request_info,
-                "batch_size": len(request_info),
-                "duration_s": duration,
-                "forward_latency_s": forward,
-                "l2_load_latency_s": l2_load,
-                "l2_backup_latency_s": l2_backup,
-                "forward_latency_source": raw.get("forward_latency_source"),
-                "start_s": cursor,
-                "end_s": cursor + duration,
-                "raw": raw,
-            }
-        )
-        cursor += duration
+        gpu_clock_after = row.get("gpu_clock_after_batch")
+        legacy_start = row.get("start_time")
+        legacy_end = row.get("end_time")
+
+        wall_clock_source = "cursor_fallback"
+        idle_gap_before_s = 0.0
+        if has_gpu_clock and gpu_clock_after not in (None, 0):
+            end_s = float(gpu_clock_after)
+            start_s = end_s - duration
+            wall_clock_source = "iteration_gpu_clock_after_batch"
+            if out:
+                idle_gap_before_s = max(start_s - out[-1]["end_s"], 0.0)
+        elif has_legacy_ts and legacy_start is not None and legacy_end is not None:
+            start_s = float(legacy_start)
+            end_s = float(legacy_end)
+            wall_clock_source = "iteration_start_end_time"
+            if out:
+                idle_gap_before_s = max(start_s - out[-1]["end_s"], 0.0)
+        else:
+            start_s = cursor
+            end_s = cursor + duration
+            cursor += duration
+
+        out.append({
+            "index": idx,
+            "batch_index": int(row.get("batch_index", row.get("iteration", idx)) or 0),
+            "source": "hisim",
+            "mode": row.get("mode") or infer_mode(request_info),
+            "rank": normalize_rank(row.get("rank")),
+            "rid_list": extract_rid_list(row),
+            "request_info": request_info,
+            "batch_size": len(request_info),
+            "duration_s": duration,
+            "forward_latency_s": forward,
+            "l2_load_latency_s": l2_load,
+            "l2_backup_latency_s": l2_backup,
+            "forward_latency_source": raw.get("forward_latency_source"),
+            "start_s": start_s,
+            "end_s": end_s,
+            "idle_gap_before_s": idle_gap_before_s,
+            "wall_clock_source": wall_clock_source,
+            "time_domain": "hisim_replay_wall_clock",
+            "raw": raw,
+        })
+    _align_hisim_batches_to_request_finish(out, hisim_dir)
     return out
+
+
+
+def _align_hisim_batches_to_request_finish(
+    batches: list[dict[str, Any]],
+    hisim_dir: Path,
+) -> None:
+    """Align the last batch_forward end to max(request.last_event_time).
+
+    This ensures the batch-forward span matches the request lifecycle span
+    in the combined trace view. Only adjusts when gpu_clock projection is
+    in use and the request.jsonl file is available.
+    """
+    if not batches:
+        return
+    request_path = hisim_dir / "request.jsonl"
+    if not request_path.exists():
+        return
+    try:
+        import json as _json
+        max_finish = 0.0
+        for line in request_path.open(encoding="utf-8"):
+            line = line.strip()
+            if not line:
+                continue
+            row = _json.loads(line)
+            finish = float(row.get("last_event_time", 0.0) or 0.0)
+            if finish > max_finish:
+                max_finish = finish
+    except Exception:
+        return
+    if max_finish <= 0:
+        return
+    last = batches[-1]
+    if last.get("wall_clock_source") != "iteration_gpu_clock_after_batch":
+        return
+    # Only nudge if the difference is within a small tolerance (microseconds)
+    # to avoid distorting the projection for genuinely different data.
+    diff = max_finish - last["end_s"]
+    if abs(diff) < 2e-6:
+        last["end_s"] = max_finish
+        last["start_s"] = last["end_s"] - last["duration_s"]
 
 
 def normalize_hisim_decisions(hisim_dir: Path) -> list[dict[str, Any]]:
@@ -778,29 +914,88 @@ def compare_predictor_events(hisim_dir: Path, expected_count: int) -> list[dict[
         for row in events
         if row.get("event") in ("trace_replay_predictor", "trace_replay_predictor_child")
     ]
+    duplicate_count = 0
+    if (
+        expected_count > 0
+        and len(predictor_rows) > expected_count
+        and len(predictor_rows) % expected_count == 0
+    ):
+        def predictor_signature(row: dict[str, Any]) -> tuple[str, str, bool]:
+            return (
+                json.dumps(row.get("request_info"), sort_keys=True),
+                json.dumps(row.get("expected_request_info"), sort_keys=True),
+                bool(row.get("matched", False)),
+            )
+
+        first_chunk = predictor_rows[:expected_count]
+        first_signatures = [predictor_signature(row) for row in first_chunk]
+        repeated = True
+        for start in range(expected_count, len(predictor_rows), expected_count):
+            chunk = predictor_rows[start : start + expected_count]
+            if [predictor_signature(row) for row in chunk] != first_signatures:
+                repeated = False
+                break
+        if repeated:
+            duplicate_count += len(predictor_rows) - expected_count
+            predictor_rows = first_chunk
     predictor_rows = sorted(
         predictor_rows,
         key=lambda row: (int(row.get("batch_index", 0) or 0), row.get("ts", 0)),
     )
+    deduped_rows = []
+    seen_predictor_keys = set()
+    for row in predictor_rows:
+        key = (
+            row.get("event"),
+            row.get("batch_index"),
+            json.dumps(row.get("request_info"), sort_keys=True),
+            json.dumps(row.get("expected_request_info"), sort_keys=True),
+            bool(row.get("matched", False)),
+        )
+        if key in seen_predictor_keys:
+            duplicate_count += 1
+            continue
+        seen_predictor_keys.add(key)
+        deduped_rows.append(row)
+    predictor_rows = deduped_rows
     out = []
     for idx, row in enumerate(predictor_rows):
         matched = bool(row.get("matched", False))
-        batch_index_match = int(row.get("batch_index", idx) or 0) == idx
+        request_info = row.get("request_info")
+        expected_request_info = row.get("expected_request_info")
+        request_info_match = (
+            expected_request_info is None
+            or sorted(expected_request_info or []) == sorted(request_info or [])
+        )
+        try:
+            batch_index = int(row.get("batch_index", idx) or 0)
+        except Exception:
+            batch_index = idx
+        batch_index_offset = batch_index - idx
+        # Child-process predictor events have used both 0-based and 1-based
+        # batch_index conventions. Keep the field as diagnostics, but do not
+        # make it a semantic failure when the replayed request shape matched.
+        batch_index_match = batch_index in (idx, idx + 1)
+        strict_match = matched and request_info_match
+        mismatch_kind = None
+        if not matched or not request_info_match:
+            mismatch_kind = "predictor_request_info_mismatch"
         out.append(
             {
                 "index": idx,
                 "semantic_type": "predictor_replay",
                 "severity": "error",
                 "batch_index": row.get("batch_index"),
-                "strict_match": matched and batch_index_match,
-                "mismatch_kind": None
-                if matched and batch_index_match
-                else "predictor_request_info_mismatch",
+                "strict_match": strict_match,
+                "mismatch_kind": mismatch_kind,
                 "matched": matched,
+                "request_info_match": request_info_match,
                 "batch_index_match": batch_index_match,
-                "request_info": row.get("request_info"),
-                "expected_request_info": row.get("expected_request_info"),
+                "batch_index_offset": batch_index_offset,
+                "request_info": request_info,
+                "expected_request_info": expected_request_info,
                 "duration_s": row.get("duration_s"),
+                "duplicate_predictor_event_count": duplicate_count,
                 "raw": row,
             }
         )
@@ -1233,19 +1428,57 @@ def actual_trace_base_s(actual: list[dict[str, Any]], actual_events: list[dict[s
     return 0.0
 
 
+
+def _populate_actual_metric_start_by_rid(
+    actual_dir: Path,
+    out: dict[str, float],
+) -> None:
+    """Populate metric-aligned TTFT start per request from requests.jsonl.
+
+    Uses ``queue_start`` as the metric start (when the scheduler begins
+    processing the request). Falls back to ``timestamp`` (request creation)
+    when ``queue_start`` is unavailable.
+    """
+    path = actual_dir / "requests.jsonl"
+    if not path.exists():
+        return
+    try:
+        for line in path.open(encoding="utf-8"):
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            rid = str(row.get("rid", ""))
+            if not rid:
+                continue
+            queue_start = row.get("queue_start")
+            if queue_start is not None:
+                out[rid] = float(queue_start)
+            else:
+                ts = row.get("timestamp")
+                if ts is not None:
+                    out[rid] = float(ts)
+    except Exception:
+        pass
+
+
 def write_actual_semantic_trace(
     events: list[dict[str, Any]],
     actual_events: list[dict[str, Any]],
     base_s: float,
     projection_by_batch: dict[int, dict[str, Any]],
+    actual_dir: Path | None = None,
 ) -> None:
     selected_index = 0
     process_result_index = 0
     request_start_by_rid: dict[str, float] = {}
     request_created_by_rid: dict[str, float] = {}
+    request_metric_start_by_rid: dict[str, float] = {}
     request_first_output_ts_by_rid: dict[str, float] = {}
     request_last_output_ts_by_rid: dict[str, float] = {}
     request_output_count_by_rid: dict[str, int] = {}
+    if actual_dir is not None:
+        _populate_actual_metric_start_by_rid(actual_dir, request_metric_start_by_rid)
     for row in sorted(actual_events, key=lambda item: (item.get("ts", 0), item.get("start_ts", 0))):
         event = row.get("event")
         phase = row.get("phase")
@@ -1356,16 +1589,19 @@ def write_actual_semantic_trace(
                     "input_length": req.get("input_length"),
                     "past_kv_length": req.get("past_kv_length"),
                     "prefix_len": req.get("prefix_len"),
-                    "ttft_origin": "scheduler_recv",
-                    "client_to_scheduler_excluded_from_ttft": True,
+                    "ttft_origin": "metric_aligned_queue_start",
+                    "client_to_scheduler_excluded_from_ttft": False,
                 }
                 request_start_abs = request_start_by_rid.get(rid)
-                if output_len == 1 and request_start_abs is not None:
-                    token_args["ttft_s"] = process_ts_abs - request_start_abs
+                metric_start_abs = request_metric_start_by_rid.get(rid, request_start_abs)
+                if output_len == 1 and metric_start_abs is not None:
+                    token_args["ttft_s"] = process_ts_abs - metric_start_abs
+                    if request_start_abs is not None and request_start_abs != metric_start_abs:
+                        token_args["scheduler_ttft_s"] = process_ts_abs - request_start_abs
                     created_abs = request_created_by_rid.get(rid)
                     if created_abs is not None:
                         token_args["request_created_to_scheduler_s"] = (
-                            request_start_abs - created_abs
+                            metric_start_abs - created_abs
                         )
                     token_name = "actual_first_token"
                     request_first_output_ts_by_rid.setdefault(rid, process_ts_abs)
@@ -1586,9 +1822,9 @@ def write_actual_request_summary_trace(
     for row in event_log.load_jsonl(path):
         rid = str(row.get("rid", ""))
         request_created = row.get("timestamp")
-        request_start = row.get("queue_start") or row.get("timestamp")
+        queue_start_val = row.get("queue_start")
         finish = row.get("finish_time") or row.get("last_event_time")
-        e2e_source = "requests_jsonl_scheduler_internal"
+        e2e_source = "requests_jsonl_timestamp_to_finish"
         client_metrics = client_metrics_by_rid.get(rid) or {}
         client_e2e = client_metrics.get("e2e_latency")
         client_response_ts = client_metrics.get("response_sent_to_client_ts")
@@ -1621,15 +1857,15 @@ def write_actual_request_summary_trace(
                         },
                     )
                 )
-        if request_start is not None and finish is not None:
-            start_s = float(request_start or 0.0) - base_s
-            dur_s = float(finish or 0.0) - float(request_start or 0.0)
+        # Main actual_request_e2e uses metric-aligned start: timestamp -> finish_time.
+        # Queue/scheduler wait is preserved as a debug sub-interval below.
+        if request_created is not None and finish is not None:
+            start_s = float(request_created) - base_s
+            dur_s = float(finish) - float(request_created)
             if start_s >= 0 and dur_s >= 0:
-                created_to_scheduler_s = None
-                if request_created is not None:
-                    created_to_scheduler_s = float(request_start or 0.0) - float(
-                        request_created or 0.0
-                    )
+                scheduler_wait_s = None
+                if queue_start_val is not None:
+                    scheduler_wait_s = float(queue_start_val) - float(request_created)
                 events.append(
                     chrome_event(
                         "actual_request_e2e",
@@ -1644,10 +1880,10 @@ def write_actual_request_summary_trace(
                             "actual_output_length": row.get("actual_output_length"),
                             "e2e_latency_s": dur_s,
                             "e2e_source": e2e_source,
-                            "time_domain": "actual_scheduler_internal",
-                            "e2e_origin": "queue_start_or_request_recv",
-                            "client_to_scheduler_excluded": True,
-                            "request_created_to_scheduler_s": created_to_scheduler_s,
+                            "time_domain": "actual_request_created_to_finish",
+                            "e2e_origin": "request_created_to_finish",
+                            "client_to_scheduler_included": True,
+                            "request_created_to_scheduler_s": scheduler_wait_s,
                             "client_response_sent_to_client_ts": client_response_ts,
                             "first_byte_latency_s": client_metrics.get("first_byte_latency"),
                             "warmup_request_count": client_metrics.get("warmup_request_count"),
@@ -1774,7 +2010,11 @@ def trace_summary_from_hisim(hisim_dir: Path) -> dict[str, Any]:
     itl = []
     total_input = 0
     total_output = 0
+    created_times: list[float] = []
+    last_event_times: list[float] = []
     for row in rows:
+        created_times.append(float(row.get("created_time", 0.0) or 0.0))
+        last_event_times.append(float(row.get("last_event_time", 0.0) or 0.0))
         gen_latencies = row.get("gen_token_latencies") or []
         if not gen_latencies:
             continue
@@ -1790,7 +2030,11 @@ def trace_summary_from_hisim(hisim_dir: Path) -> dict[str, Any]:
             inter_token_latencies = gen_latencies_f[1:]
             itl.extend(inter_token_latencies)
             tpot.append(sum(inter_token_latencies) / len(inter_token_latencies))
-    duration = max(e2e) if e2e else None
+    # Workload wall span: from earliest request creation to latest request finish.
+    if created_times and last_event_times:
+        duration = max(last_event_times) - min(created_times)
+    else:
+        duration = max(e2e) if e2e else None
     return {
         "completed": len(e2e),
         "num_requests": len(e2e),
@@ -1813,8 +2057,9 @@ def trace_summary_from_raw(raw_dir: Path) -> dict[str, Any]:
     completed = 0
     total_input = 0
     total_output = 0
-    request_duration_s: float | None = None
     request_start_ts: float | None = None
+    all_start_ts: list[float] = []
+    all_end_ts: list[float] = []
     token_state_by_rid: dict[str, dict[str, Any]] = {}
     itl: list[float] = []
     for row in rows:
@@ -1825,9 +2070,12 @@ def trace_summary_from_raw(raw_dir: Path) -> dict[str, Any]:
             start_ts = row.get("start_ts")
             if start_ts is not None:
                 try:
-                    request_start_ts = float(start_ts)
+                    start_f = float(start_ts)
                 except (TypeError, ValueError):
-                    request_start_ts = None
+                    start_f = None
+                if start_f is not None:
+                    request_start_ts = start_f
+                    all_start_ts.append(start_f)
             duration_s = row.get("duration_s")
             rid_list = row.get("rid_list") or []
             if duration_s is not None:
@@ -1836,7 +2084,6 @@ def trace_summary_from_raw(raw_dir: Path) -> dict[str, Any]:
                 except (TypeError, ValueError):
                     duration_f = None
                 if duration_f is not None:
-                    request_duration_s = duration_f
                     count = len(rid_list) or 1
                     total_input += count * int(
                         row.get("payload_summary", {}).get("input_len", 0) or 0
@@ -1846,6 +2093,8 @@ def trace_summary_from_raw(raw_dir: Path) -> dict[str, Any]:
                     total_output += count * int(
                         row.get("payload_summary", {}).get("output_len", 0) or 0
                     )
+                    if start_f is not None:
+                        all_end_ts.append(start_f + duration_f)
         elif event in ("raw_first_token", "raw_token_output"):
             rid = str(row.get("rid", ""))
             if not rid:
@@ -1903,16 +2152,21 @@ def trace_summary_from_raw(raw_dir: Path) -> dict[str, Any]:
 
     if not total_output:
         total_output = token_total_output
+    # Workload wall span: from earliest request start to latest request end.
+    if all_start_ts and all_end_ts:
+        duration = max(all_end_ts) - min(all_start_ts)
+    else:
+        duration = max(e2e) if e2e else None
     return {
         "completed": completed or len(ttft),
         "num_requests": completed or len(ttft),
-        "duration": request_duration_s,
+        "duration": duration,
         "total_input": total_input or None,
         "total_output": total_output or None,
         "input_throughput": (
             None
-            if request_duration_s is None or request_duration_s <= 0
-            else total_input / request_duration_s
+            if duration is None or duration <= 0
+            else total_input / duration
         ),
         "mean_e2e_latency_ms": ms_or_none(mean_or_none(e2e)),
         "mean_ttft_ms": ms_or_none(mean_or_none(ttft)),
@@ -2040,7 +2294,7 @@ def load_stdout_metrics_from_dir(
     return {}, "missing"
 
 
-RAW_HISIM_MAPE_KEYS = (
+STDOUT_MAPE_KEYS = (
     "mean_ttft_ms",
     "mean_tpot_ms",
     "mean_e2e_latency_ms",
@@ -2062,37 +2316,84 @@ def metric_mape_percent(predicted: Any, actual: Any) -> float | None:
     return abs(predicted_f - actual_f) / abs(actual_f) * 100.0
 
 
-def raw_hisim_stdout_mape(sections: dict[str, Any]) -> dict[str, Any]:
-    raw_metrics = (sections.get("raw") or {}).get("stdout_metrics") or {}
-    hisim_metrics = (sections.get("hisim") or {}).get("stdout_metrics") or {}
+def stdout_pair_mape(
+    sections: dict[str, Any],
+    *,
+    baseline: str,
+    prediction: str,
+) -> dict[str, Any]:
+    baseline_metrics = (sections.get(baseline) or {}).get("stdout_metrics") or {}
+    prediction_metrics = (sections.get(prediction) or {}).get("stdout_metrics") or {}
     metrics: dict[str, Any] = {}
     values: list[float] = []
-    for key in RAW_HISIM_MAPE_KEYS:
-        raw_value = raw_metrics.get(key)
-        hisim_value = hisim_metrics.get(key)
-        mape = metric_mape_percent(hisim_value, raw_value)
+    for key in STDOUT_MAPE_KEYS:
+        baseline_value = baseline_metrics.get(key)
+        prediction_value = prediction_metrics.get(key)
+        mape = metric_mape_percent(prediction_value, baseline_value)
         if mape is not None:
             values.append(mape)
         metrics[key] = {
-            "raw": raw_value,
-            "hisim": hisim_value,
+            baseline: baseline_value,
+            prediction: prediction_value,
             "mape_percent": mape,
         }
     return {
-        "baseline": "raw",
-        "prediction": "hisim",
+        "baseline": baseline,
+        "prediction": prediction,
         "metrics": metrics,
         "mean_mape_percent": mean(values) if values else None,
     }
 
 
+def raw_hisim_stdout_mape(sections: dict[str, Any]) -> dict[str, Any]:
+    return stdout_pair_mape(sections, baseline="raw", prediction="hisim")
+
+
+def write_stdout_mape_report(
+    out_dir: Path,
+    *,
+    stem: str,
+    title: str,
+    mape: dict[str, Any],
+) -> None:
+    with (out_dir / f"{stem}.json").open("w", encoding="utf-8") as f:
+        json.dump(mape, f, ensure_ascii=False, indent=2, sort_keys=True)
+        f.write("\n")
+    baseline = str(mape.get("baseline"))
+    prediction = str(mape.get("prediction"))
+    with (out_dir / f"{stem}.md").open("w", encoding="utf-8") as f:
+        f.write(f"# {title}\n\n")
+        f.write(f"- `baseline`: `{baseline}`\n")
+        f.write(f"- `prediction`: `{prediction}`\n")
+        f.write(f"- `mean_mape_percent`: `{mape.get('mean_mape_percent')}`\n")
+        for key, row in (mape.get("metrics") or {}).items():
+            f.write(
+                f"- `{key}`: {baseline}=`{row.get(baseline)}`, "
+                f"{prediction}=`{row.get(prediction)}`, "
+                f"mape_percent=`{row.get('mape_percent')}`\n"
+            )
+
+
 def write_stdout_trace_summary_compare(
     out_dir: Path,
     *,
+    actual_dir: Path,
     raw_dir: Path | None,
     hisim_dir: Path,
 ) -> dict[str, Any]:
     sections: dict[str, Any] = {}
+    actual_stdout_metrics, actual_stdout_source = load_stdout_metrics_from_dir(
+        actual_dir,
+        stdout_log_name="client.stdout.log",
+        fallback_json_name="client_metrics.jsonl",
+    )
+    actual_trace_metrics = trace_summary_from_actual(actual_dir)
+    sections["actual"] = {
+        "stdout_source": actual_stdout_source,
+        "trace_source": "events.jsonl",
+        **merge_summary_values("actual", actual_stdout_metrics, actual_trace_metrics),
+    }
+
     if raw_dir is not None:
         raw_stdout_metrics, raw_stdout_source = load_stdout_metrics_from_dir(
             raw_dir,
@@ -2144,21 +2445,25 @@ def write_stdout_trace_summary_compare(
                     f.write(f"- `{key}`: stdout=`{value.get('stdout')}`, trace=`{value.get('trace')}`, delta=`{value.get('delta')}`\n")
         f.write("\n")
 
-    mape = raw_hisim_stdout_mape(sections)
-    with (out_dir / "raw_hisim_stdout_mape.json").open("w", encoding="utf-8") as f:
-        json.dump(mape, f, ensure_ascii=False, indent=2, sort_keys=True)
-        f.write("\n")
-    with (out_dir / "raw_hisim_stdout_mape.md").open("w", encoding="utf-8") as f:
-        f.write("# Raw vs HiSim Stdout MAPE\n\n")
-        f.write("- `baseline`: `raw`\n")
-        f.write("- `prediction`: `hisim`\n")
-        f.write(f"- `mean_mape_percent`: `{mape.get('mean_mape_percent')}`\n")
-        for key, row in (mape.get("metrics") or {}).items():
-            f.write(
-                f"- `{key}`: raw=`{row.get('raw')}`, "
-                f"hisim=`{row.get('hisim')}`, "
-                f"mape_percent=`{row.get('mape_percent')}`\n"
-            )
+    write_stdout_mape_report(
+        out_dir,
+        stem="actual_hisim_stdout_mape",
+        title="Actual vs HiSim Stdout MAPE",
+        mape=stdout_pair_mape(sections, baseline="actual", prediction="hisim"),
+    )
+    if "raw" in sections:
+        write_stdout_mape_report(
+            out_dir,
+            stem="raw_hisim_stdout_mape",
+            title="Raw vs HiSim Stdout MAPE",
+            mape=raw_hisim_stdout_mape(sections),
+        )
+        write_stdout_mape_report(
+            out_dir,
+            stem="raw_actual_stdout_mape",
+            title="Raw vs Actual Stdout MAPE",
+            mape=stdout_pair_mape(sections, baseline="raw", prediction="actual"),
+        )
 
     return sections
 
@@ -3695,6 +4000,9 @@ def write_chrome_trace(
                     "forward_latency_s": row.get("forward_latency_s"),
                     "l2_load_latency_s": row.get("l2_load_latency_s"),
                     "l2_backup_latency_s": row.get("l2_backup_latency_s"),
+                    "time_domain": row.get("time_domain", "hisim_replay_wall_clock"),
+                    "wall_clock_source": row.get("wall_clock_source", "cursor_fallback"),
+                    "idle_gap_before_s": row.get("idle_gap_before_s", 0.0),
                 },
             )
         )
@@ -3703,6 +4011,7 @@ def write_chrome_trace(
         actual_events,
         actual_base_s,
         actual_projection_by_batch,
+        actual_dir=actual_dir,
     )
     write_actual_request_summary_trace(events, actual_dir, actual_base_s)
     write_hisim_simulated_semantic_trace(events, hisim, hisim_dir)
@@ -4010,6 +4319,7 @@ def main() -> None:
     write_summary(out_dir, actual, hisim, rows, output_length_mismatches, semantic_summary)
     stdout_trace_summary = write_stdout_trace_summary_compare(
         out_dir,
+        actual_dir=actual_dir,
         raw_dir=raw_dir,
         hisim_dir=hisim_dir,
     )
