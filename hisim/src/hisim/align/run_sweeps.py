@@ -11,7 +11,8 @@ import matplotlib.pyplot as plt
 # Define paths
 SCRIPT_DIR = Path(__file__).parent.resolve()
 COMPARE_ROOT = Path("/workspace/hisim_align/hisim_sglang_compare")
-ARTIFACTS_DIR = Path("/root/.gemini/antigravity-ide/brain/1211e98e-1148-48af-827a-a28ba88c4cbf")
+ARTIFACTS_DIR = Path("/root/.gemini/antigravity-ide/brain/fc0b0a7a-18a9-4a6e-8dd3-6115778c9824")
+
 
 # Config defaults
 ENV_DEFAULTS = {
@@ -43,9 +44,10 @@ ENV_DEFAULTS = {
     "RAW_SGLANG_WARMUP_REQUESTS": "1",
     "RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP": "1",
     "RAW_SGLANG_STREAM": "1",
-    "MAPE_USE_RAW": "0",
+    "MAPE_USE_RAW": "1",
     "DISABLE_OVERLAP_SCHEDULE": "0",
     "DISABLE_CUDA_GRAPH": "0",
+    "CUDA_GRAPH_MAX_BS": "64",
     "PORT": "31020",
     "RAW_PORT": "31021",
     "CLIENT_TIMEOUT": "180",
@@ -139,12 +141,19 @@ def run_pipeline(scenario_key, method_key, point_val, *, mape_use_raw=False):
     env["COMPARE_DIR"] = str(run_root / "compare_semantic_two_axis")
     env["RAW_DIR"] = str(run_root / "raw_sglang")
     env["MAPE_USE_RAW"] = "1" if mape_use_raw else "0"
+    
+    force_recollect = os.environ.get("FORCE_RECOLLECT", "0") == "1"
     existing_actual = actual_data_available(run_root)
     existing_hisim = hisim_replay_available(run_root)
-    if existing_actual:
+    if existing_actual and not force_recollect:
         env["SKIP_COLLECT"] = "1"
-    if existing_actual and existing_hisim:
+    else:
+        env["SKIP_COLLECT"] = "0"
+        
+    if existing_actual and existing_hisim and not force_recollect:
         env["SKIP_REPLAY"] = "1"
+    else:
+        env["SKIP_REPLAY"] = "0"
     
     env["WORKLOAD_MODE"] = method["workload_mode"]
     env["GENERATE_INPUT_LEN"] = str(scenario["input_len"])
@@ -168,12 +177,12 @@ def run_pipeline(scenario_key, method_key, point_val, *, mape_use_raw=False):
         env["ACTUAL_SGLANG_CUDA_TIMING_MODE"] = "async"
         env["ACTUAL_SGLANG_TORCH_PROFILE"] = "0"
         env["HISIM_REPLAY_DURATION_SOURCE"] = "actual"
-        if not actual_data_available(run_root):
+        if not actual_data_available(run_root) or force_recollect:
             env["SKIP_COLLECT"] = "0"
     if mape_use_raw:
         env["RAW_SGLANG_COLLECT"] = "1"
         skip_raw_collect_explicit = "SKIP_RAW_SGLANG_COLLECT" in os.environ
-        if raw_data_available(run_root):
+        if raw_data_available(run_root) and not force_recollect:
             if not skip_raw_collect_explicit:
                 env["SKIP_RAW_SGLANG_COLLECT"] = "1"
         else:
@@ -181,6 +190,7 @@ def run_pipeline(scenario_key, method_key, point_val, *, mape_use_raw=False):
     else:
         env["RAW_SGLANG_COLLECT"] = "0"
         env["SKIP_RAW_SGLANG_COLLECT"] = "1"
+
         
     print(f"\n========================================================")
     print(f"[sweeps] RUNNING: Scenario {scenario_key} ({scenario['name']}) | Method {method_key} | Point {point_val}")
@@ -413,7 +423,7 @@ def main():
     parser.add_argument("--scenario", type=str, default=None, choices=["a", "b", "c", "d"], help="Scenario to run (a, b, c, or d).")
     parser.add_argument("--method", type=str, default=None, choices=["single_batch", "rps"], help="Method to run (single_batch or rps).")
     parser.add_argument("--point", type=int, default=None, help="Sweep point value (e.g. Batch Size or RPS).")
-    parser.add_argument("--MAPE_use_raw", action="store_true", help="Use raw-vs-HiSim MAPE and enable raw collection/reuse. Defaults to actual-vs-HiSim MAPE. Set SKIP_RAW_SGLANG_COLLECT=0 to force raw recollection.")
+    parser.add_argument("--MAPE_use_raw", action="store_true", default=True, help="Use raw-vs-HiSim MAPE and enable raw collection/reuse. Set SKIP_RAW_SGLANG_COLLECT=0 to force raw recollection.")
     args = parser.parse_args()
     
     # Check if single point parameters are specified
@@ -469,11 +479,13 @@ def main():
                 run_root = COMPARE_ROOT / run_name
                 mape_json_path = run_root / "compare_semantic_two_axis" / selected_mape_filename(args.MAPE_use_raw)
                 
+                force_recollect = os.environ.get("FORCE_RECOLLECT", "0") == "1"
                 force_selected_mape = (
                     args.MAPE_use_raw
                     and os.environ.get("SKIP_RAW_SGLANG_COLLECT") == "0"
-                )
+                ) or force_recollect
                 if mape_json_path.exists() and not force_selected_mape:
+
                     with mape_json_path.open("r", encoding="utf-8") as f:
                         results[method_key][scenario_key][str(pt)] = json.load(f)
                     with db_path.open("w", encoding="utf-8") as f:

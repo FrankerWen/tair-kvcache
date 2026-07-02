@@ -58,7 +58,9 @@ HISIM_TRACE_WARMUP_PREFILL_WRITE="${HISIM_TRACE_WARMUP_PREFILL_WRITE:-1}"
 HISIM_TRACE_MICRO_EVENTS="${HISIM_TRACE_MICRO_EVENTS:-1}"
 DISABLE_OVERLAP_SCHEDULE="${DISABLE_OVERLAP_SCHEDULE:-1}"
 DISABLE_CUDA_GRAPH="${DISABLE_CUDA_GRAPH:-1}"
+CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-64}"
 FORCE_PREPARE_MODEL="${FORCE_PREPARE_MODEL:-0}"
+
 
 case "${ACTUAL_SGLANG_CUDA_TIMING_MODE}" in
   off)
@@ -148,6 +150,7 @@ export ACTUAL_SGLANG_CUDA_TIMING
 export ACTUAL_SGLANG_STREAM
 export DISABLE_OVERLAP_SCHEDULE
 export DISABLE_CUDA_GRAPH
+export CUDA_GRAPH_MAX_BS
 
 "${PYTHON}" - "${ACTUAL_DIR}" <<'PY'
 import json
@@ -166,6 +169,7 @@ row = {
     "ts": time.time(),
     "disable_overlap_schedule": os.environ.get("DISABLE_OVERLAP_SCHEDULE", "0") == "1",
     "disable_cuda_graph": os.environ.get("DISABLE_CUDA_GRAPH", "1") == "1",
+    "cuda_graph_max_bs": int(os.environ.get("CUDA_GRAPH_MAX_BS", "64")),
     "hisim_sglang_cmp_sync_cuda": os.environ.get("HISIM_SGLANG_CMP_SYNC_CUDA", ""),
     "actual_sglang_cuda_timing_mode": os.environ.get("ACTUAL_SGLANG_CUDA_TIMING_MODE", ""),
     "actual_sglang_cuda_timing_enabled": os.environ.get("ACTUAL_SGLANG_CUDA_TIMING", "0") == "1",
@@ -209,7 +213,7 @@ CLIENT_STDOUT="${ACTUAL_DIR}/client.stdout.log"
 CLIENT_STDERR="${ACTUAL_DIR}/client.stderr.log"
 
 echo "Launching SGLang server with internal HiSim trace sink"
-echo "Actual collect overlap: DISABLE_OVERLAP_SCHEDULE=${DISABLE_OVERLAP_SCHEDULE}, HISIM_SGLANG_CMP_SYNC_CUDA=${HISIM_SGLANG_CMP_SYNC_CUDA}, DISABLE_CUDA_GRAPH=${DISABLE_CUDA_GRAPH}"
+echo "Actual collect overlap: DISABLE_OVERLAP_SCHEDULE=${DISABLE_OVERLAP_SCHEDULE}, HISIM_SGLANG_CMP_SYNC_CUDA=${HISIM_SGLANG_CMP_SYNC_CUDA}, DISABLE_CUDA_GRAPH=${DISABLE_CUDA_GRAPH}, CUDA_GRAPH_MAX_BS=${CUDA_GRAPH_MAX_BS}"
 echo "Actual CUDA timing mode: ACTUAL_SGLANG_CUDA_TIMING_MODE=${ACTUAL_SGLANG_CUDA_TIMING_MODE}, SGLANG_HISIM_TRACE_CUDA_TIMING=${SGLANG_HISIM_TRACE_CUDA_TIMING}"
 echo "Actual collect warmup requests: ACTUAL_SGLANG_WARMUP_REQUESTS=${ACTUAL_SGLANG_WARMUP_REQUESTS}"
 echo "Actual collect flush after warmup: ACTUAL_SGLANG_FLUSH_CACHE_AFTER_WARMUP=${ACTUAL_SGLANG_FLUSH_CACHE_AFTER_WARMUP}"
@@ -235,7 +239,10 @@ fi
 
 if [[ "${DISABLE_CUDA_GRAPH}" == "1" ]]; then
   SERVER_ARGS+=(--disable-cuda-graph)
+else
+  SERVER_ARGS+=(--cuda-graph-max-bs "${CUDA_GRAPH_MAX_BS}")
 fi
+
 
 SERVER_ARGS+=(
   --hisim-trace-dir "${ACTUAL_DIR}"
@@ -269,13 +276,13 @@ for _ in $(seq 1 "${SERVER_READY_TIMEOUT}"); do
     wait "${SERVER_PID}" || true
     exit 1
   fi
-  if curl -sS "http://${HOST}:${PORT}" -o /dev/null >/dev/null 2>&1; then
+  if curl -sS "http://${HOST}:${PORT}/get_server_info" -o /dev/null >/dev/null 2>&1; then
     break
   fi
   sleep 1
 done
 
-if ! curl -sS "http://${HOST}:${PORT}" -o /dev/null >/dev/null; then
+if ! curl -sS "http://${HOST}:${PORT}/get_server_info" -o /dev/null >/dev/null; then
   echo "Timed out waiting for SGLang server. Tail of ${SERVER_LOG}:" >&2
   tail -n 120 "${SERVER_LOG}" >&2 || true
   exit 1

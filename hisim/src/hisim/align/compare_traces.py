@@ -1951,17 +1951,18 @@ def load_stdout_summary(path: Path) -> dict[str, Any] | None:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return None
+    last_payload = None
     for line in lines:
         if STDOUT_SUMMARY_PREFIX not in line:
             continue
         try:
             prefix_idx = line.find(STDOUT_SUMMARY_PREFIX)
             payload = json.loads(line[prefix_idx + len(STDOUT_SUMMARY_PREFIX) :])
+            if isinstance(payload, dict):
+                last_payload = payload
         except json.JSONDecodeError:
             continue
-        if isinstance(payload, dict):
-            return payload
-    return None
+    return last_payload
 
 
 def mean_or_none(values: list[float]) -> float | None:
@@ -2226,7 +2227,7 @@ def load_stdout_metrics_from_dir(
             text = fallback_path.read_text(encoding="utf-8")
             if fallback_json_name.endswith(".jsonl") or "\n" in text.strip():
                 lines = [l.strip() for l in text.splitlines() if l.strip()]
-                data = json.loads(lines[0]) if lines else None
+                data = json.loads(lines[-1]) if lines else None
             else:
                 data = json.loads(text)
         except Exception:

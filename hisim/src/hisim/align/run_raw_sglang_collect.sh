@@ -44,6 +44,7 @@ RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP="${RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP:-1}"
 RAW_SGLANG_STREAM="${RAW_SGLANG_STREAM:-1}"
 DISABLE_OVERLAP_SCHEDULE="${DISABLE_OVERLAP_SCHEDULE:-1}"
 DISABLE_CUDA_GRAPH="${DISABLE_CUDA_GRAPH:-1}"
+CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-64}"
 FORCE_PREPARE_MODEL="${FORCE_PREPARE_MODEL:-0}"
 
 model_ready() {
@@ -71,6 +72,7 @@ export RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP
 export RAW_SGLANG_STREAM
 export DISABLE_OVERLAP_SCHEDULE
 export DISABLE_CUDA_GRAPH
+export CUDA_GRAPH_MAX_BS
 
 # Hard-disable HiSim/SGLang trace sink env for this raw baseline.
 unset SGLANG_HISIM_TRACE_DIR
@@ -103,6 +105,7 @@ row = {
     "stream": os.environ.get("RAW_SGLANG_STREAM", "1") == "1",
     "disable_overlap_schedule": os.environ.get("DISABLE_OVERLAP_SCHEDULE", "0") == "1",
     "disable_cuda_graph": os.environ.get("DISABLE_CUDA_GRAPH", "1") == "1",
+    "cuda_graph_max_bs": int(os.environ.get("CUDA_GRAPH_MAX_BS", "64")),
 }
 with (out_dir / "raw_events.jsonl").open("a", encoding="utf-8") as f:
     f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
@@ -128,7 +131,7 @@ CLIENT_STDOUT="${RAW_DIR}/client.stdout.log"
 CLIENT_STDERR="${RAW_DIR}/client.stderr.log"
 
 echo "Launching raw SGLang server without HiSim trace"
-echo "Raw collect overlap: DISABLE_OVERLAP_SCHEDULE=${DISABLE_OVERLAP_SCHEDULE}, DISABLE_CUDA_GRAPH=${DISABLE_CUDA_GRAPH}"
+echo "Raw collect overlap: DISABLE_OVERLAP_SCHEDULE=${DISABLE_OVERLAP_SCHEDULE}, DISABLE_CUDA_GRAPH=${DISABLE_CUDA_GRAPH}, CUDA_GRAPH_MAX_BS=${CUDA_GRAPH_MAX_BS}"
 echo "Raw collect warmup requests: RAW_SGLANG_WARMUP_REQUESTS=${RAW_SGLANG_WARMUP_REQUESTS}"
 echo "Raw collect flush after warmup: RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP=${RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP}"
 echo "Raw collect streaming: RAW_SGLANG_STREAM=${RAW_SGLANG_STREAM}"
@@ -151,7 +154,10 @@ fi
 
 if [[ "${DISABLE_CUDA_GRAPH}" == "1" ]]; then
   SERVER_ARGS+=(--disable-cuda-graph)
+else
+  SERVER_ARGS+=(--cuda-graph-max-bs "${CUDA_GRAPH_MAX_BS}")
 fi
+
 
 "${PYTHON}" -m sglang.launch_server \
   "${SERVER_ARGS[@]}" \
@@ -174,13 +180,13 @@ for _ in $(seq 1 "${SERVER_READY_TIMEOUT}"); do
     wait "${SERVER_PID}" || true
     exit 1
   fi
-  if curl -sS "http://${HOST}:${RAW_PORT}" -o /dev/null >/dev/null 2>&1; then
+  if curl -sS "http://${HOST}:${RAW_PORT}/get_server_info" -o /dev/null >/dev/null 2>&1; then
     break
   fi
   sleep 1
 done
 
-if ! curl -sS "http://${HOST}:${RAW_PORT}" -o /dev/null >/dev/null; then
+if ! curl -sS "http://${HOST}:${RAW_PORT}/get_server_info" -o /dev/null >/dev/null; then
   echo "Timed out waiting for raw SGLang server. Tail of ${SERVER_LOG}:" >&2
   tail -n 120 "${SERVER_LOG}" >&2 || true
   exit 1
@@ -222,6 +228,7 @@ case "${WORKLOAD_MODE}" in
 
   bench|bench_serving)
     echo "Raw calibration for bench_serving is intentionally client-output only."
+    rm -f "${RAW_DIR}/client_metrics.jsonl"
     "${PYTHON}" -m sglang.bench_serving \
       --backend sglang \
       --host "${HOST}" \
