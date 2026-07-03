@@ -94,6 +94,12 @@ model_ready() {
 
 mkdir -p "${ACTUAL_DIR}"
 mkdir -p "${CACHE_ROOT}"
+rm -f \
+  "${ACTUAL_DIR}/client_metrics.jsonl" \
+  "${ACTUAL_DIR}/events.jsonl" \
+  "${ACTUAL_DIR}/raw_events.jsonl" \
+  "${ACTUAL_DIR}/requests.jsonl" \
+  "${ACTUAL_DIR}/summary.json"
 
 export PYTHONPATH="${SCRIPT_DIR}:${HISIM_ROOT}/src:${SGLANG_ROOT}/python:${PYTHONPATH:-}"
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${CACHE_ROOT}/xdg}"
@@ -132,6 +138,7 @@ append_ignore_rid_prefix() {
   esac
 }
 append_ignore_rid_prefix "${ACTUAL_SGLANG_WARMUP_RID_PREFIX}"
+append_ignore_rid_prefix "HEALTH_CHECK"
 if [[ "${ACTUAL_SGLANG_TORCH_PROFILE}" == "1" ]]; then
   append_ignore_rid_prefix "${ACTUAL_SGLANG_PROFILE_RID_PREFIX}"
 fi
@@ -276,13 +283,13 @@ for _ in $(seq 1 "${SERVER_READY_TIMEOUT}"); do
     wait "${SERVER_PID}" || true
     exit 1
   fi
-  if curl -sS "http://${HOST}:${PORT}/get_server_info" -o /dev/null >/dev/null 2>&1; then
+  if curl -sS --max-time 5 "http://${HOST}:${PORT}/get_server_info" -o /dev/null >/dev/null 2>&1; then
     break
   fi
   sleep 1
 done
 
-if ! curl -sS "http://${HOST}:${PORT}/get_server_info" -o /dev/null >/dev/null; then
+if ! curl -sS --max-time 5 "http://${HOST}:${PORT}/get_server_info" -o /dev/null >/dev/null; then
   echo "Timed out waiting for SGLang server. Tail of ${SERVER_LOG}:" >&2
   tail -n 120 "${SERVER_LOG}" >&2 || true
   exit 1

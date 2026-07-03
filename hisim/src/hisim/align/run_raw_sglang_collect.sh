@@ -56,6 +56,10 @@ model_ready() {
 
 mkdir -p "${RAW_DIR}"
 mkdir -p "${CACHE_ROOT}"
+rm -f \
+  "${RAW_DIR}/client_metrics.jsonl" \
+  "${RAW_DIR}/raw_events.jsonl" \
+  "${RAW_DIR}/summary.json"
 
 export PYTHONPATH="${HISIM_ROOT}/src:${SGLANG_ROOT}/python:${PYTHONPATH:-}"
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${CACHE_ROOT}/xdg}"
@@ -180,13 +184,13 @@ for _ in $(seq 1 "${SERVER_READY_TIMEOUT}"); do
     wait "${SERVER_PID}" || true
     exit 1
   fi
-  if curl -sS "http://${HOST}:${RAW_PORT}/get_server_info" -o /dev/null >/dev/null 2>&1; then
+  if curl -sS --max-time 5 "http://${HOST}:${RAW_PORT}/get_server_info" -o /dev/null >/dev/null 2>&1; then
     break
   fi
   sleep 1
 done
 
-if ! curl -sS "http://${HOST}:${RAW_PORT}/get_server_info" -o /dev/null >/dev/null; then
+if ! curl -sS --max-time 5 "http://${HOST}:${RAW_PORT}/get_server_info" -o /dev/null >/dev/null; then
   echo "Timed out waiting for raw SGLang server. Tail of ${SERVER_LOG}:" >&2
   tail -n 120 "${SERVER_LOG}" >&2 || true
   exit 1
