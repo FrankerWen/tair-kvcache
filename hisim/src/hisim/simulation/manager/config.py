@@ -184,6 +184,9 @@ class ConfigManager:
             config: dict = json.load(f)
         predictor_config = config.get("predictor", {})
         if predictor_config.get("name") == "aiconfigurator":
+            predictor_model_path = predictor_config.get("model_path")
+            if predictor_model_path and not getattr(model, "model_path", None):
+                model.model_path = predictor_model_path
             device_name = predictor_config.get("device_name")
             hw.name = device_name
             database_mode = predictor_config.get("database_mode", "SILICON")
@@ -205,6 +208,7 @@ class ConfigManager:
                 xgb_model_path=xgb_model_path,
                 workload_distribution=workload_distribution,
                 moe_backend=moe_backend,
+                ignore_oom_sign=bool(predictor_config.get("ignore_oom_sign", False)),
             )
         else:
             raise ValueError(f"Unknown predictor name: {predictor_config.get('name')}")

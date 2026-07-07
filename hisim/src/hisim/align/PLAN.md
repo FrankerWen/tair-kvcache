@@ -1,6 +1,6 @@
 # hisim 与 SGLang 运行准确性对比计划
 
-本文档用于沉淀 hisim 仿真过程与 SGLang 实际运行过程的对比方案、执行步骤和后续实验记录。当前配套脚本在 `/workspace/hisim_align/hisim_sglang_align/`，待修改源码统一放在 `/workspace/hisim_align/`。
+本文档用于沉淀 hisim 仿真过程与 SGLang 实际运行过程的对比方案、执行步骤和后续实验记录。当前配套脚本和运行时源码统一在 `/workspace/hisim_align/tair-kvcache/hisim/src/hisim/align/`；`.venv-hisim/`、`model_cache/` 和输出结果保留在外部目录。
 
 ## 目标
 
@@ -45,7 +45,7 @@
 ## 最小原型命令
 
 ```bash
-cd /workspace/hisim_align/hisim_sglang_align
+cd /workspace/hisim_align/tair-kvcache/hisim/src/hisim/align
 
 # 1. 实测采集，默认输出到 /workspace/hisim_align/hisim_sglang_compare/<timestamp>/actual
 bash run_sglang_collect.sh
@@ -54,7 +54,7 @@ bash run_sglang_collect.sh
 RUN_ROOT=/workspace/hisim_align/hisim_sglang_compare/20260604_120000
 
 # 3. hisim replay，使用 actual forward latency 代替 AIC predictor
-PYTHONPATH=/workspace/hisim_align/hisim_sglang_align:/workspace/hisim_align/tair-kvcache/hisim/src:/workspace/hisim_align/sglang/python:$PYTHONPATH \
+PYTHONPATH=/workspace/hisim_align/tair-kvcache/hisim/src/hisim/align:/workspace/hisim_align/tair-kvcache/hisim/src:/workspace/hisim_align/sglang/python:$PYTHONPATH \
 python run_hisim_replay.py \
   --actual-dir "$RUN_ROOT/actual" \
   --out-dir "$RUN_ROOT/hisim" \
@@ -156,7 +156,7 @@ python scripts/hisim_sglang_compare/compare_traces.py \
 
 - 确认正式 TraceSink / observer 需要修改 SGLang 源码；旧 runtime patch fallback 已移除。
 - 已在 `/workspace/hisim_align/sglang` 克隆 `FrankerWen/sglang.git`，并从官方 `sgl-project/sglang` 的 `v0.5.9` tag 对应 commit 创建 `feature/hisim-trace-sink` 分支。
-- `.venv-hisim` 的 editable SGLang 安装已切到 `/workspace/hisim_align/sglang/python`；后续固定使用 `/workspace/hisim_align/hisim_sglang_align/.venv-hisim/bin/python`。
+- `.venv-hisim` 的 editable SGLang 安装已切到 `/workspace/hisim_align/sglang/python`；当前运行环境默认通过 `ALIGN_RUNTIME_ROOT=/workspace/hisim_align/hisim_sglang_align` 使用外部 `.venv-hisim/bin/python`。
 - 第一阶段新增 `sglang.srt.tracing.hisim_trace.HiSimTraceSink`，默认关闭，通过 `--hisim-trace-dir` 或 `SGLANG_HISIM_TRACE_DIR` 显式开启。
 - 已接入 scheduler 侧 `request_recv`、`batch_selected`、`batch_forward begin/end`、`batch_process_result`，并在 tokenizer dispatch 时传播 `created_time`。
 - sink 使用内存 buffer 批量 flush，默认不采集 CUDA memory snapshot，以降低 Python 调用和 JSONL 写入开销。

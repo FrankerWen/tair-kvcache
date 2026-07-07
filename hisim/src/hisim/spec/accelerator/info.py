@@ -2,6 +2,27 @@ from hisim.spec.accelerator.base import AcceleratorInfo
 
 
 class NVIDIA:
+    NVIDIA_H100_SXM = AcceleratorInfo.from_dict(
+        config={
+            "name": "NVIDIA H100 SXM",
+            "device_alias": ["H100", "h100", "h100_sxm", "H100_SXM"],
+            "tflops": {
+                "FP8_TENSOR": 1979,
+                "INT8_TENSOR": 1979,
+                "FP16_TENSOR": 989,
+                "BF16_TENSOR": 989,
+                "FP32": 67,
+            },
+            "hbm_capacity_gb": 80,
+            "hbm_bandwidth_gb": 3350,
+            "inter_node_bandwidth_gb": 64,
+            "intra_node_bandwidth_gb": 900,
+            "vendor": "NVIDIA",
+            "ref": "https://resources.nvidia.com/en-us-tensor-core/nvidia-tensor-core-gpu-datasheet",
+        },
+        save_to_registry=True,
+    )
+
     NVIDIA_H20 = AcceleratorInfo.from_dict(
         config={
             "name": "NVIDIA H20",

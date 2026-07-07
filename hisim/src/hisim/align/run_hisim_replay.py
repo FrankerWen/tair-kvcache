@@ -8,6 +8,10 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
 from hisim_sglang_compare import event_log
 from hisim_sglang_compare.trace_replay_predictor import (
     apply_replay_duration_override,
@@ -57,7 +61,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--load-format", default="dummy")
     parser.add_argument("--backend-version", default="0.5.9")
-    parser.add_argument("--sim-accelerator-name", default="NVIDIA H20")
+    parser.add_argument("--sim-accelerator-name", default="NVIDIA H100 SXM")
+    parser.add_argument(
+        "--predictor-source",
+        choices=["trace_replay", "aiconfigurator"],
+        default="trace_replay",
+        help="Use collected batch durations for the standard replay, or native AIC timing prediction.",
+    )
+    parser.add_argument("--aic-device-name", default="h100_sxm")
+    parser.add_argument("--aic-database-mode", default="HYBRID")
+    parser.add_argument("--aic-database-path", default=None)
+    parser.add_argument("--aic-workload-distribution", default="balanced")
+    parser.add_argument("--aic-moe-backend", default=None)
+    parser.add_argument("--aic-prefill-scale-factor", type=float, default=1.0)
+    parser.add_argument("--aic-decode-scale-factor", type=float, default=1.0)
     parser.add_argument("--hbm-capacity-gb", type=int, default=80)
     parser.add_argument("--hbm-bandwidth-gb", type=int, default=3350)
     parser.add_argument("--max-total-tokens", type=int, default=1024)
@@ -166,6 +183,20 @@ def row_matches_rids(row: dict, include_rids: set[str] | None) -> bool:
 
 
 def write_sim_config(args: argparse.Namespace, out_dir: Path) -> Path:
+    predictor_config = {
+        "name": "aiconfigurator",
+        "device_name": args.aic_device_name,
+        "model_path": args.model_path,
+        "database_mode": args.aic_database_mode,
+        "prefill_scale_factor": args.aic_prefill_scale_factor,
+        "decode_scale_factor": args.aic_decode_scale_factor,
+        "workload_distribution": args.aic_workload_distribution,
+        "ignore_oom_sign": True,
+    }
+    if args.aic_database_path:
+        predictor_config["database_path"] = args.aic_database_path
+    if args.aic_moe_backend:
+        predictor_config["moe_backend"] = args.aic_moe_backend
     config = {
         "platform": {
             "accelerator": {"name": args.sim_accelerator_name},
@@ -175,10 +206,7 @@ def write_sim_config(args: argparse.Namespace, out_dir: Path) -> Path:
             "memory_write_bandwidth_gb": 64,
             "num_device_per_node": 8,
         },
-        "predictor": {
-            "name": "aiconfigurator",
-            "device_name": "h100_sxm",
-        },
+        "predictor": predictor_config,
         "scheduler": {
             "tp_size": args.tp_size,
             "ep_size": args.ep_size,
@@ -615,6 +643,7 @@ def main() -> None:
         "hisim_replay_duration_source",
         phase="instant",
         requested_source=args.replay_duration_source,
+        predictor_source=args.predictor_source,
         override_count=0 if duration_overrides_by_index is None else len(duration_overrides_by_index),
         effective_source=(
             "actual"
@@ -682,12 +711,35 @@ def main() -> None:
         client_metrics_path=str(client_metrics_path),
     )
 
-    patch_hisim_predictor(
-        actual_events,
-        fallback_s=args.fallback_latency_s,
-        duration_overrides_by_index=duration_overrides_by_index,
-        host_overhead_s=host_overhead_s,
-        include_rids=official_rids,
+    if args.predictor_source == "trace_replay":
+        patch_hisim_predictor(
+            actual_events,
+            fallback_s=args.fallback_latency_s,
+            duration_overrides_by_index=duration_overrides_by_index,
+            host_overhead_s=host_overhead_s,
+            include_rids=official_rids,
+        )
+    else:
+        os.environ.pop("HISIM_TRACE_REPLAY_BATCHES_PATH", None)
+        os.environ.pop("HISIM_TRACE_REPLAY_FALLBACK_S", None)
+        os.environ.pop("HISIM_TRACE_REPLAY_HOST_OVERHEAD_S", None)
+        event_log.write_event(
+            "hisim_aic_predictor_config",
+            phase="instant",
+            device_name=args.aic_device_name,
+            backend_version=args.backend_version,
+            database_mode=args.aic_database_mode,
+            database_path=args.aic_database_path,
+            workload_distribution=args.aic_workload_distribution,
+            moe_backend=args.aic_moe_backend,
+            prefill_scale_factor=args.aic_prefill_scale_factor,
+            decode_scale_factor=args.aic_decode_scale_factor,
+            deepgemm_disabled=os.environ.get("SGLANG_ENABLE_JIT_DEEPGEMM") == "0",
+        )
+    event_log.write_event(
+        "hisim_replay_predictor_source",
+        phase="instant",
+        predictor_source=args.predictor_source,
     )
     patch_hisim_mock_allocators()
     replay_enable_overlap = actual_overlap_enabled(actual_events)

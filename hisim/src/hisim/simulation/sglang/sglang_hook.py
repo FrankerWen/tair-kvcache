@@ -615,6 +615,7 @@ class C_SchedulerHook(BaseHook):
 
     REQUEST_STATS: dict[str, RequestStats] = defaultdict(RequestStats)
     ITERATION_STATS: list[dict] = []
+    AIC_OP_BREAKDOWN_STATS: list[dict] = []
     LAST_CPU_TS: float = 0
     LAST_FLUSH_TS: float = 0
     HISIM_BATCH: HisimScheduleBatch = None
@@ -993,6 +994,7 @@ class C_SchedulerHook(BaseHook):
                 hisim_batch = HisimScheduleBatch(reqs=[])
                 C_SchedulerHook.HISIM_BATCH_META = {}
                 batch_meta = {}
+                aic_op_breakdown = None
                 forward_latency = 0
                 mode = "UNKNOWN"
                 if batch.forward_mode.is_extend():
@@ -1048,6 +1050,19 @@ class C_SchedulerHook(BaseHook):
                         "scheduler_cpu_clock_source": C_SchedulerHook.CPU_CLOCK_SOURCE,
                     }
                     C_SchedulerHook.HISIM_BATCH_META = batch_meta
+                    pop_last_breakdown = getattr(
+                        C_SchedulerHook.INFERENCE_PREDICTOR,
+                        "pop_last_breakdown",
+                        None,
+                    )
+                    if callable(pop_last_breakdown):
+                        aic_op_breakdown = pop_last_breakdown()
+                    if aic_op_breakdown is not None:
+                        aic_op_breakdown = {
+                            **batch_meta,
+                            **aic_op_breakdown,
+                            "predicted_latency_s": predicted_latency,
+                        }
 
                     if C_SchedulerHook.SIM_MODE == MockSimulationMode.BLOCKING:
                         now = time.time()
@@ -1078,6 +1093,7 @@ class C_SchedulerHook(BaseHook):
                     ret.hisim_batch_meta = dict(batch_meta)
                     ret.hisim_batch_request_info = hisim_batch.request_info()
                     ret.hisim_forward_latency = forward_latency
+                    ret.hisim_aic_op_breakdown = aic_op_breakdown
                 except Exception:
                     pass
 
@@ -1174,6 +1190,11 @@ class C_SchedulerHook(BaseHook):
                         else []
                     )
                 )
+                aic_op_breakdown = (
+                    getattr(result, "hisim_aic_op_breakdown")
+                    if result is not None and hasattr(result, "hisim_aic_op_breakdown")
+                    else None
+                )
 
                 C_SchedulerHook.ITERATION_STATS.append(
                     {
@@ -1187,6 +1208,20 @@ class C_SchedulerHook(BaseHook):
                         "gpu_clock_clamped_to_cpu_clock": gpu_clock_clamped_to_cpu_clock,
                     }
                 )
+                if aic_op_breakdown is not None:
+                    C_SchedulerHook.AIC_OP_BREAKDOWN_STATS.append(
+                        {
+                            **aic_op_breakdown,
+                            "requests": batch_request_info,
+                            "forward_latency": current_inference_dur,
+                            "final_forward_latency_s": current_inference_dur,
+                            "l2_load_latency": hicache_l2_load_dur,
+                            "l2_backup_latency": hicache_l2_backup_dur,
+                            "gpu_clock_before_batch": gpu_clock_before_batch,
+                            "gpu_clock_after_batch": StateManager.get_global_clock(),
+                            "gpu_clock_clamped_to_cpu_clock": gpu_clock_clamped_to_cpu_clock,
+                        }
+                    )
 
                 original_send_output_tok = getattr(self, "send_to_tokenizer", None)
                 original_send_output_detok = getattr(self, "send_to_detokenizer", None)
@@ -1264,6 +1299,13 @@ class C_SchedulerHook(BaseHook):
                         for item in C_SchedulerHook.ITERATION_STATS:
                             f.write(json.dumps(item) + "\n")
 
+                    if C_SchedulerHook.AIC_OP_BREAKDOWN_STATS:
+                        with open(f"{output_dir}/aic_op_breakdown.jsonl", "w") as f:
+                            for item in C_SchedulerHook.AIC_OP_BREAKDOWN_STATS:
+                                f.write(
+                                    json.dumps(item, cls=CustomJsonEncoder) + "\n"
+                                )
+
                     with open(f"{output_dir}/request.jsonl", "w") as f:
                         for item in stats:
                             f.write(json.dumps(asdict(item)) + "\n")
@@ -1278,6 +1320,7 @@ class C_SchedulerHook(BaseHook):
             StateManager.reset()
             C_SchedulerHook.REQUEST_STATS.clear()
             C_SchedulerHook.ITERATION_STATS.clear()
+            C_SchedulerHook.AIC_OP_BREAKDOWN_STATS.clear()
             C_SchedulerHook.HISIM_BATCH_META = {}
             C_SchedulerHook.HISIM_BATCH = None
             C_SchedulerHook.LAST_CPU_TS = 0

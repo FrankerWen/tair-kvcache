@@ -15,5 +15,6 @@ __pycache__/
 !.bazeliskrc
 !.aoneci
 compile_commands.json
-stub_sourcehisim_sglang_compare
-hisim/src/hisim/align/hisim_sglang_compare
+stub_source
+hisim/src/hisim/align/sweep_checks/
+hisim/src/hisim/align/sweep_results_aic.json

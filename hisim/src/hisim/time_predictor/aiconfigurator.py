@@ -247,6 +247,61 @@ def _split_gen_attn_other(latency_dict: dict) -> tuple[str, float, float, float]
     return gen_k, gen_ms, other_ms, total_ms
 
 
+def _jsonable(value):
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    if hasattr(value, "value"):
+        return _jsonable(value.value)
+    return str(value)
+
+
+def _runtime_config_dict(runtime_config: RuntimeConfig) -> dict:
+    return {
+        key: _jsonable(value)
+        for key, value in vars(runtime_config).items()
+        if not key.startswith("_")
+    }
+
+
+def _aic_op_family(op_name: str) -> str:
+    name = str(op_name).lower()
+    if "moe" in name:
+        return "MoE"
+    if "mla" in name or "attention" in name or "attn" in name:
+        return "MLA/attention"
+    if "norm" in name:
+        return "Norm"
+    if "act" in name:
+        return "Activation"
+    if (
+        "gemm" in name
+        or "logits" in name
+        or "router" in name
+        or "downscale" in name
+        or "dense" in name
+        or "shared" in name
+        or "linear" in name
+    ):
+        return "GEMM/linear"
+    if "embedding" in name or "p2p" in name or "dispatch" in name:
+        return "Other"
+    return "Other"
+
+
+def _sum_by_family(latency_dict: dict[str, float]) -> dict[str, float]:
+    families: dict[str, float] = {}
+    for op_name, latency_ms in latency_dict.items():
+        family = _aic_op_family(op_name)
+        families[family] = families.get(family, 0.0) + float(latency_ms)
+    return families
+
+
 def _parse_decode_bs_range_from_xgb_model_path(
     xgb_decode_model_path: str,
 ) -> tuple[int, int]:
@@ -279,6 +334,10 @@ def get_perf_model(
     workload_distribution: str = "power_law_1.2",
     moe_backend: Optional[str] = None,
 ) -> models.BaseModel:
+    weight_data_type = sched_config.data_type
+    if getattr(model, "quant_method", None) == "fp8":
+        weight_data_type = DataType.FP8
+
     model_config = ModelConfig(
         pp_size=sched_config.pp_size,
         tp_size=sched_config.tp_size,
@@ -287,10 +346,10 @@ def get_perf_model(
         attention_dp_size=sched_config.dp_size,
         overwrite_num_layers=model.num_hidden_layers if model.num_hidden_layers > 0 else 0,
         gemm_quant_mode=MAP_DTYPE_TO_GEMMQuantMode.get(
-            sched_config.data_type, GEMMQuantMode.bfloat16
+            weight_data_type, GEMMQuantMode.bfloat16
         ),
         moe_quant_mode=MAP_DTYPE_TO_MoEQuantMode.get(
-            sched_config.data_type, MoEQuantMode.bfloat16
+            weight_data_type, MoEQuantMode.bfloat16
         ),
         kvcache_quant_mode=MAP_DTYPE_TO_KVCacheQuantMode.get(
             sched_config.kv_cache_data_type, KVCacheQuantMode.bfloat16
@@ -299,7 +358,7 @@ def get_perf_model(
             sched_config.kv_cache_data_type, FMHAQuantMode.bfloat16
         ),
         comm_quant_mode=MAP_DTYPE_TO_CommQunatMode.get(
-            sched_config.data_type, CommQuantMode.half
+            weight_data_type, CommQuantMode.half
         ),
         moe_backend=moe_backend,
         workload_distribution=workload_distribution,
@@ -388,11 +447,18 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
         decode_scale_factor: float = 1,
         workload_distribution: str = "power_law_1.2",
         moe_backend: Optional[str] = None,
+        ignore_oom_sign: bool = False,
     ):
         super().__init__(model, hw, config)
 
         self.prefill_scale_factor = prefill_scale_factor
         self.decode_scale_factor = decode_scale_factor
+        self.ignore_oom_sign = ignore_oom_sign
+        self.workload_distribution = workload_distribution
+        self.moe_backend = moe_backend
+        self.database_path = database_path
+        self.database_mode = database_mode
+        self._last_breakdown: dict | None = None
 
         if isinstance(database_mode, str):
             database_mode = self._get_database_mode(database_mode)
@@ -413,15 +479,31 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
 
         # --- Replace the original function to support more flexible request input. --- #
 
-        db_nearest_1d_point_helper = database._nearest_1d_point_helper
+        if hasattr(database, "_nearest_1d_point_helper"):
+            db_nearest_1d_point_helper = database._nearest_1d_point_helper
 
-        def wrapped_nearest_1d_point_helper(
-            x: int, values: list[int], inner_only: bool = False
-        ):
-            # Disable the inner_only by default
-            return db_nearest_1d_point_helper(x, values, inner_only)
+            def wrapped_nearest_1d_point_helper(
+                x: int, values: list[int], inner_only: bool = False
+            ):
+                # Disable the inner_only by default
+                return db_nearest_1d_point_helper(x, values, inner_only)
 
-        database._nearest_1d_point_helper = wrapped_nearest_1d_point_helper
+            database._nearest_1d_point_helper = wrapped_nearest_1d_point_helper
+        else:
+            try:
+                import aiconfigurator.sdk.interpolation as interpolation
+
+                if hasattr(interpolation, "nearest_1d_point_helper"):
+                    orig_nearest_1d_point_helper = interpolation.nearest_1d_point_helper
+
+                    def wrapped_nearest_1d_point_helper(
+                        x: int, values: list[int], inner_only: bool = False
+                    ):
+                        return orig_nearest_1d_point_helper(x, values, inner_only=inner_only)
+
+                    interpolation.nearest_1d_point_helper = wrapped_nearest_1d_point_helper
+            except ImportError:
+                pass
 
         # --- End --- #
 
@@ -440,6 +522,11 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
         self.xgb_bucket_models = []
         if xgb_model_path is not None:
             self.xgb_bucket_models = _load_bucket_models(xgb_model_path)
+
+    def pop_last_breakdown(self) -> dict | None:
+        breakdown = self._last_breakdown
+        self._last_breakdown = None
+        return breakdown
 
     def _get_database_mode(self, mode: str) -> DatabaseMode:
         return {
@@ -467,12 +554,98 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
 
         return actual_flops / avg_flops
 
+    def _record_breakdown(
+        self,
+        *,
+        batch: ScheduleBatch,
+        runtime_config: RuntimeConfig,
+        static_mode: str,
+        latency_dict: dict,
+        source_dict: dict | None,
+        summary,
+        gen_attn_scale: float | None = None,
+        xgb_metadata: dict | None = None,
+    ) -> None:
+        op_latency_ms = {
+            str(op_name): float(latency_ms)
+            for op_name, latency_ms in latency_dict.items()
+        }
+        source = {
+            str(op_name): _jsonable(src)
+            for op_name, src in (source_dict or {}).items()
+        }
+        scale_factor = (
+            float(self.decode_scale_factor)
+            if batch.is_decode()
+            else float(self.prefill_scale_factor)
+        )
+        scaled_op_latency_ms = {
+            op_name: latency_ms * scale_factor
+            for op_name, latency_ms in op_latency_ms.items()
+        }
+        unscaled_total_ms = float(sum(op_latency_ms.values()))
+        scaled_total_ms = float(sum(scaled_op_latency_ms.values()))
+        oom = bool(summary.check_oom())
+        signed_scaled_total_ms = (
+            -scaled_total_ms if oom and not self.ignore_oom_sign else scaled_total_ms
+        )
+        self._last_breakdown = {
+            "schema": "hisim_aic_op_breakdown.v1",
+            "phase": "DECODE" if batch.is_decode() else "EXTEND",
+            "static_mode": static_mode,
+            "mode": "DECODE" if batch.is_decode() else "EXTEND",
+            "runtime_config": _runtime_config_dict(runtime_config),
+            "request_info": _jsonable(batch.request_info()),
+            "batch_size": int(batch.batch_size),
+            "model": {
+                "name": getattr(self.model, "name", None),
+                "model_type": getattr(self.model, "model_type", None),
+                "num_hidden_layers": getattr(self.model, "num_hidden_layers", None),
+                "num_experts_per_tok": getattr(self.model, "num_experts_per_tok", None),
+                "n_routed_experts": getattr(self.model, "n_routed_experts", None),
+            },
+            "accelerator": {
+                "name": getattr(self.hw, "name", None),
+            },
+            "aic_config": {
+                "database_mode": _jsonable(self.database_mode),
+                "database_path": self.database_path,
+                "workload_distribution": self.workload_distribution,
+                "moe_backend": self.moe_backend,
+                "prefill_scale_factor": float(self.prefill_scale_factor),
+                "decode_scale_factor": float(self.decode_scale_factor),
+                "ignore_oom_sign": bool(self.ignore_oom_sign),
+            },
+            "op_latency_ms": op_latency_ms,
+            "op_source": source,
+            "family_latency_ms": _sum_by_family(op_latency_ms),
+            "scaled_op_latency_ms": scaled_op_latency_ms,
+            "scaled_family_latency_ms": _sum_by_family(scaled_op_latency_ms),
+            "unscaled_total_ms": unscaled_total_ms,
+            "scale_factor": scale_factor,
+            "scaled_total_ms": scaled_total_ms,
+            "signed_scaled_total_ms": signed_scaled_total_ms,
+            "final_predicted_latency_s": signed_scaled_total_ms / 1e3,
+            "oom": oom,
+            "kv_cache_oom": bool(
+                summary.check_kv_cache_oom()
+                if hasattr(summary, "check_kv_cache_oom")
+                else False
+            ),
+        }
+        if gen_attn_scale is not None:
+            self._last_breakdown["gen_attn_scale"] = float(gen_attn_scale)
+        if xgb_metadata is not None:
+            self._last_breakdown["xgb"] = _jsonable(xgb_metadata)
+
     def predict_infer_time(self, batch: ScheduleBatch) -> float:
+        self._last_breakdown = None
         infer_time = 0
         if batch.is_decode():
             # Decode: output sequence length (osl) = 2, input sequence length (isl) = mean(past_kv_length)
             isl = int(np.mean([req.past_kv_length for req in batch.reqs]))
             gen_attn_scale = -1
+            xgb_metadata = None
             # Try to use XGBoost bucket model
             if len(self.xgb_bucket_models) > 0:
                 picked = _pick_bucket_model(self.xgb_bucket_models, batch.batch_size)
@@ -487,6 +660,13 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
                         batch.reqs, xgb_reg, max_bs=xgb_max_bs
                     )
                     gen_attn_scale = 1.0 / pred_ratio
+                    xgb_metadata = {
+                        "bucket_low": int(_lo),
+                        "bucket_high": int(_hi),
+                        "model_path": _p,
+                        "pred_ratio": float(pred_ratio),
+                        "max_bs": int(xgb_max_bs),
+                    }
 
             if gen_attn_scale < 0:
                 runtime_config = RuntimeConfig(
@@ -501,6 +681,21 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
                 )
             summary = self._session.run_static(runtime_config, mode="static_gen")
             latency_dict = summary.get_generation_latency_dict()
+            source_dict = (
+                summary.get_generation_source_dict()
+                if hasattr(summary, "get_generation_source_dict")
+                else {}
+            )
+            self._record_breakdown(
+                batch=batch,
+                runtime_config=runtime_config,
+                static_mode="static_gen",
+                latency_dict=latency_dict,
+                source_dict=source_dict,
+                summary=summary,
+                gen_attn_scale=gen_attn_scale if gen_attn_scale >= 0 else None,
+                xgb_metadata=xgb_metadata,
+            )
 
         else:
             # Prefill: output sequence length (osl) = 1, input sequence length (isl) = mean(past_kv + input), prefix = mean(past_kv)
@@ -530,10 +725,24 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
 
             summary = self._session.run_static(runtime_config, mode="static_ctx")
             latency_dict = summary.get_context_latency_dict()
+            source_dict = (
+                summary.get_context_source_dict()
+                if hasattr(summary, "get_context_source_dict")
+                else {}
+            )
+            self._record_breakdown(
+                batch=batch,
+                runtime_config=runtime_config,
+                static_mode="static_ctx",
+                latency_dict=latency_dict,
+                source_dict=source_dict,
+                summary=summary,
+            )
         infer_time = sum(latency_dict.values())
         if summary.check_oom():
             logger.warning("Out of memory detected during estimation.")
-            infer_time = -infer_time
+            if not self.ignore_oom_sign:
+                infer_time = -infer_time
         if batch.is_decode():
             infer_time *= self.decode_scale_factor
         else:

@@ -3,9 +3,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-PYTHON="${PYTHON:-${SCRIPT_DIR}/.venv-hisim/bin/python}"
+ALIGN_RUNTIME_ROOT="${ALIGN_RUNTIME_ROOT:-/workspace/hisim_align/hisim_sglang_align}"
+PYTHON="${PYTHON:-${ALIGN_RUNTIME_ROOT}/.venv-hisim/bin/python}"
 HISIM_ROOT="${HISIM_ROOT:-/workspace/hisim_align/tair-kvcache/hisim}"
 SGLANG_ROOT="${SGLANG_ROOT:-/workspace/hisim_align/sglang}"
+COMPARE_PACKAGE_ROOT="${COMPARE_PACKAGE_ROOT:-${SCRIPT_DIR}}"
 MODEL_SRC="${MODEL_SRC:-/workspace/models/DeepSeek-V4-Flash-FP8}"
 COMPARE_ROOT="${COMPARE_ROOT:-/workspace/hisim_align/hisim_sglang_compare}"
 RUN_ROOT="${RUN_ROOT:-${COMPARE_ROOT}/$(date +%Y%m%d_%H%M%S)}"
@@ -16,7 +18,7 @@ RAW_PORT="${RAW_PORT:-${PORT:-30000}}"
 TP_SIZE="${TP_SIZE:-1}"
 NUM_LAYERS="${NUM_LAYERS:-1}"
 MAX_POSITION_EMBEDDINGS="${MAX_POSITION_EMBEDDINGS:-2048}"
-MODEL_CACHE_ROOT="${MODEL_CACHE_ROOT:-${SCRIPT_DIR}/model_cache}"
+MODEL_CACHE_ROOT="${MODEL_CACHE_ROOT:-${ALIGN_RUNTIME_ROOT}/model_cache}"
 MODEL_SRC_NAME="$(basename "${MODEL_SRC}")"
 MODEL_DIR="${MODEL_DIR:-${MODEL_CACHE_ROOT}/${MODEL_SRC_NAME}_layers${NUM_LAYERS}_maxpos${MAX_POSITION_EMBEDDINGS}}"
 
@@ -42,9 +44,19 @@ CLIENT_TIMEOUT="${CLIENT_TIMEOUT:-120}"
 RAW_SGLANG_WARMUP_REQUESTS="${RAW_SGLANG_WARMUP_REQUESTS:-1}"
 RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP="${RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP:-1}"
 RAW_SGLANG_STREAM="${RAW_SGLANG_STREAM:-1}"
+EP_DISPATCH_ALGORITHM="${EP_DISPATCH_ALGORITHM:-}"
+INIT_EXPERT_LOCATION="${INIT_EXPERT_LOCATION:-}"
+EXPERT_DISTRIBUTION_RECORDER_MODE="${EXPERT_DISTRIBUTION_RECORDER_MODE:-}"
+EXPERT_DISTRIBUTION_RECORDER_BUFFER_SIZE="${EXPERT_DISTRIBUTION_RECORDER_BUFFER_SIZE:-}"
+ENABLE_EXPERT_DISTRIBUTION_METRICS="${ENABLE_EXPERT_DISTRIBUTION_METRICS:-0}"
+DISABLE_SHARED_EXPERTS_FUSION="${DISABLE_SHARED_EXPERTS_FUSION:-0}"
 DISABLE_OVERLAP_SCHEDULE="${DISABLE_OVERLAP_SCHEDULE:-1}"
 DISABLE_CUDA_GRAPH="${DISABLE_CUDA_GRAPH:-1}"
 CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-64}"
+REAL_CUDA_VISIBLE_DEVICES="${REAL_CUDA_VISIBLE_DEVICES:-4}"
+CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-${REAL_CUDA_VISIBLE_DEVICES}}"
+SGLANG_ENABLE_JIT_DEEPGEMM="${SGLANG_ENABLE_JIT_DEEPGEMM:-0}"
+SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM="${SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM:-0}"
 FORCE_PREPARE_MODEL="${FORCE_PREPARE_MODEL:-0}"
 
 model_ready() {
@@ -61,7 +73,7 @@ rm -f \
   "${RAW_DIR}/raw_events.jsonl" \
   "${RAW_DIR}/summary.json"
 
-export PYTHONPATH="${HISIM_ROOT}/src:${SGLANG_ROOT}/python:${PYTHONPATH:-}"
+export PYTHONPATH="${SCRIPT_DIR}:${COMPARE_PACKAGE_ROOT}:${HISIM_ROOT}/src:${SGLANG_ROOT}/python:${PYTHONPATH:-}"
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${CACHE_ROOT}/xdg}"
 export HF_HOME="${HF_HOME:-${CACHE_ROOT}/hf}"
 export HF_HUB_CACHE="${HF_HUB_CACHE:-${HF_HOME}/hub}"
@@ -74,9 +86,20 @@ export FLASHINFER_DISABLE_VERSION_CHECK="${FLASHINFER_DISABLE_VERSION_CHECK:-1}"
 export RAW_SGLANG_WARMUP_REQUESTS
 export RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP
 export RAW_SGLANG_STREAM
+export EP_DISPATCH_ALGORITHM
+export INIT_EXPERT_LOCATION
+export EXPERT_DISTRIBUTION_RECORDER_MODE
+export EXPERT_DISTRIBUTION_RECORDER_BUFFER_SIZE
+export ENABLE_EXPERT_DISTRIBUTION_METRICS
+export DISABLE_SHARED_EXPERTS_FUSION
 export DISABLE_OVERLAP_SCHEDULE
 export DISABLE_CUDA_GRAPH
 export CUDA_GRAPH_MAX_BS
+export REAL_CUDA_VISIBLE_DEVICES
+export CUDA_VISIBLE_DEVICES
+export SGLANG_ENABLE_JIT_DEEPGEMM
+export SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM
+export PYTHONDONTWRITEBYTECODE="${PYTHONDONTWRITEBYTECODE:-1}"
 
 # Hard-disable HiSim/SGLang trace sink env for this raw baseline.
 unset SGLANG_HISIM_TRACE_DIR
@@ -107,9 +130,20 @@ row = {
     "warmup_request_count": int(os.environ.get("RAW_SGLANG_WARMUP_REQUESTS", "0") or 0),
     "flush_cache_after_warmup": os.environ.get("RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP", "1") == "1",
     "stream": os.environ.get("RAW_SGLANG_STREAM", "1") == "1",
+    "ep_dispatch_algorithm": os.environ.get("EP_DISPATCH_ALGORITHM", ""),
+    "init_expert_location": os.environ.get("INIT_EXPERT_LOCATION", ""),
+    "expert_distribution_recorder_mode": os.environ.get("EXPERT_DISTRIBUTION_RECORDER_MODE", ""),
+    "enable_expert_distribution_metrics": os.environ.get("ENABLE_EXPERT_DISTRIBUTION_METRICS", "0") == "1",
+    "disable_shared_experts_fusion": os.environ.get("DISABLE_SHARED_EXPERTS_FUSION", "0") == "1",
     "disable_overlap_schedule": os.environ.get("DISABLE_OVERLAP_SCHEDULE", "0") == "1",
     "disable_cuda_graph": os.environ.get("DISABLE_CUDA_GRAPH", "1") == "1",
     "cuda_graph_max_bs": int(os.environ.get("CUDA_GRAPH_MAX_BS", "64")),
+    "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
+    "real_cuda_visible_devices_default": os.environ.get("REAL_CUDA_VISIBLE_DEVICES", ""),
+    "sglang_enable_jit_deepgemm": os.environ.get("SGLANG_ENABLE_JIT_DEEPGEMM", ""),
+    "sglang_batch_invariant_ops_enable_mm_deepgemm": os.environ.get("SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM", ""),
+    "sglang_ep_dispatch_algorithm": os.environ.get("SGLANG_EP_DISPATCH_ALGORITHM", "fake"),
+    "sglang_disable_shared_experts_fusion": os.environ.get("SGLANG_DISABLE_SHARED_EXPERTS_FUSION", "1"),
 }
 with (out_dir / "raw_events.jsonl").open("a", encoding="utf-8") as f:
     f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
@@ -136,9 +170,14 @@ CLIENT_STDERR="${RAW_DIR}/client.stderr.log"
 
 echo "Launching raw SGLang server without HiSim trace"
 echo "Raw collect overlap: DISABLE_OVERLAP_SCHEDULE=${DISABLE_OVERLAP_SCHEDULE}, DISABLE_CUDA_GRAPH=${DISABLE_CUDA_GRAPH}, CUDA_GRAPH_MAX_BS=${CUDA_GRAPH_MAX_BS}"
+echo "Raw collect device: CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
+echo "Raw collect DeepGEMM: SGLANG_ENABLE_JIT_DEEPGEMM=${SGLANG_ENABLE_JIT_DEEPGEMM}, SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM=${SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM}"
 echo "Raw collect warmup requests: RAW_SGLANG_WARMUP_REQUESTS=${RAW_SGLANG_WARMUP_REQUESTS}"
 echo "Raw collect flush after warmup: RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP=${RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP}"
 echo "Raw collect streaming: RAW_SGLANG_STREAM=${RAW_SGLANG_STREAM}"
+echo "Raw collect EP dispatch: SGLANG_EP_DISPATCH_ALGORITHM=${SGLANG_EP_DISPATCH_ALGORITHM:-}, INIT_EXPERT_LOCATION=${INIT_EXPERT_LOCATION:-}"
+echo "Raw collect expert recorder: EXPERT_DISTRIBUTION_RECORDER_MODE=${EXPERT_DISTRIBUTION_RECORDER_MODE:-}, ENABLE_EXPERT_DISTRIBUTION_METRICS=${ENABLE_EXPERT_DISTRIBUTION_METRICS:-}"
+echo "Raw collect shared experts fusion: SGLANG_DISABLE_SHARED_EXPERTS_FUSION=${SGLANG_DISABLE_SHARED_EXPERTS_FUSION:-}"
 SERVER_ARGS=(
   --model-path "${MODEL_DIR}"
   --host "${HOST}"
@@ -162,6 +201,30 @@ else
   SERVER_ARGS+=(--cuda-graph-max-bs "${CUDA_GRAPH_MAX_BS}")
 fi
 
+if [[ -n "${SGLANG_EP_DISPATCH_ALGORITHM:-}" ]]; then
+  SERVER_ARGS+=(--ep-dispatch-algorithm "${SGLANG_EP_DISPATCH_ALGORITHM}")
+fi
+
+if [[ -n "${INIT_EXPERT_LOCATION}" ]]; then
+  SERVER_ARGS+=(--init-expert-location "${INIT_EXPERT_LOCATION}")
+fi
+
+if [[ -n "${EXPERT_DISTRIBUTION_RECORDER_MODE}" ]]; then
+  SERVER_ARGS+=(--expert-distribution-recorder-mode "${EXPERT_DISTRIBUTION_RECORDER_MODE}")
+fi
+
+if [[ -n "${EXPERT_DISTRIBUTION_RECORDER_BUFFER_SIZE}" ]]; then
+  SERVER_ARGS+=(--expert-distribution-recorder-buffer-size "${EXPERT_DISTRIBUTION_RECORDER_BUFFER_SIZE}")
+fi
+
+if [[ "${ENABLE_EXPERT_DISTRIBUTION_METRICS}" == "1" ]]; then
+  SERVER_ARGS+=(--enable-expert-distribution-metrics)
+fi
+
+if [[ "${SGLANG_DISABLE_SHARED_EXPERTS_FUSION:-0}" == "1" ]]; then
+  SERVER_ARGS+=(--disable-shared-experts-fusion)
+fi
+
 
 "${PYTHON}" -m sglang.launch_server \
   "${SERVER_ARGS[@]}" \
@@ -176,7 +239,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
+server_ready_from_log() {
+  [[ -f "${SERVER_LOG}" ]] \
+    && grep -Eq "The server is fired up and ready|Application startup complete|Uvicorn running" "${SERVER_LOG}"
+}
+
 echo "Waiting for raw server at http://${HOST}:${RAW_PORT}"
+SERVER_READY=0
 for _ in $(seq 1 "${SERVER_READY_TIMEOUT}"); do
   if ! kill -0 "${SERVER_PID}" >/dev/null 2>&1; then
     echo "Raw SGLang server exited before becoming ready. Tail of ${SERVER_LOG}:" >&2
@@ -184,13 +253,18 @@ for _ in $(seq 1 "${SERVER_READY_TIMEOUT}"); do
     wait "${SERVER_PID}" || true
     exit 1
   fi
-  if curl -sS --max-time 5 "http://${HOST}:${RAW_PORT}/get_server_info" -o /dev/null >/dev/null 2>&1; then
+  if server_ready_from_log; then
+    SERVER_READY=1
+    break
+  fi
+  if curl -fsS --connect-timeout 1 --max-time 2 "http://${HOST}:${RAW_PORT}/server_info" -o /dev/null >/dev/null 2>&1; then
+    SERVER_READY=1
     break
   fi
   sleep 1
 done
 
-if ! curl -sS --max-time 5 "http://${HOST}:${RAW_PORT}/get_server_info" -o /dev/null >/dev/null; then
+if [[ "${SERVER_READY}" != "1" ]]; then
   echo "Timed out waiting for raw SGLang server. Tail of ${SERVER_LOG}:" >&2
   tail -n 120 "${SERVER_LOG}" >&2 || true
   exit 1
@@ -231,24 +305,22 @@ case "${WORKLOAD_MODE}" in
     ;;
 
   bench|bench_serving)
-    echo "Raw calibration for bench_serving is intentionally client-output only."
+    echo "Raw calibration for bench_serving uses local RPS /generate client."
     rm -f "${RAW_DIR}/client_metrics.jsonl"
-    "${PYTHON}" -m sglang.bench_serving \
-      --backend sglang \
+    "${PYTHON}" "${SCRIPT_DIR}/rps_sglang_client.py" \
+      --source raw \
       --host "${HOST}" \
       --port "${RAW_PORT}" \
-      --model "${MODEL_DIR}" \
-      --tokenizer "${MODEL_DIR}" \
-      --dataset-name random \
+      --out-dir "${RAW_DIR}" \
+      --model-dir "${MODEL_DIR}" \
       --num-prompts "${NUM_PROMPTS}" \
-      --random-input-len "${GENERATE_INPUT_LEN}" \
-      --random-output-len "${GENERATE_OUTPUT_LEN}" \
+      --input-len "${GENERATE_INPUT_LEN}" \
+      --output-len "${GENERATE_OUTPUT_LEN}" \
       --random-range-ratio "${RANDOM_RANGE_RATIO:-1.0}" \
       --request-rate "${REQUEST_RATE:-1}" \
       --warmup-requests "${BENCH_WARMUP_REQUESTS:-${RAW_SGLANG_WARMUP_REQUESTS}}" \
-      --extra-request-body '{"ignore_eos": true}' \
-      --output-file "${RAW_DIR}/client_metrics.jsonl" \
-      --disable-tqdm \
+      --request-id-prefix "raw_bench_serving" \
+      --timeout "${CLIENT_TIMEOUT}" \
       >"${CLIENT_STDOUT}" 2>"${CLIENT_STDERR}"
     ;;
 

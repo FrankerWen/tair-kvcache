@@ -4,9 +4,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-PYTHON="${PYTHON:-${SCRIPT_DIR}/.venv-hisim/bin/python}"
+ALIGN_RUNTIME_ROOT="${ALIGN_RUNTIME_ROOT:-/workspace/hisim_align/hisim_sglang_align}"
+PYTHON="${PYTHON:-${ALIGN_RUNTIME_ROOT}/.venv-hisim/bin/python}"
 HISIM_ROOT="${HISIM_ROOT:-/workspace/hisim_align/tair-kvcache/hisim}"
 SGLANG_ROOT="${SGLANG_ROOT:-/workspace/hisim_align/sglang}"
+COMPARE_PACKAGE_ROOT="${COMPARE_PACKAGE_ROOT:-${SCRIPT_DIR}}"
 MODEL_SRC="${MODEL_SRC:-/workspace/models/DeepSeek-V4-Flash-FP8}"
 COMPARE_ROOT="${COMPARE_ROOT:-/workspace/hisim_align/hisim_sglang_compare}"
 RUN_ROOT="${RUN_ROOT:-${COMPARE_ROOT}/$(date +%Y%m%d_%H%M%S)}"
@@ -17,7 +19,7 @@ PORT="${PORT:-30000}"
 TP_SIZE="${TP_SIZE:-1}"
 NUM_LAYERS="${NUM_LAYERS:-1}"
 MAX_POSITION_EMBEDDINGS="${MAX_POSITION_EMBEDDINGS:-2048}"
-MODEL_CACHE_ROOT="${MODEL_CACHE_ROOT:-${SCRIPT_DIR}/model_cache}"
+MODEL_CACHE_ROOT="${MODEL_CACHE_ROOT:-${ALIGN_RUNTIME_ROOT}/model_cache}"
 MODEL_SRC_NAME="$(basename "${MODEL_SRC}")"
 MODEL_DIR="${MODEL_DIR:-${MODEL_CACHE_ROOT}/${MODEL_SRC_NAME}_layers${NUM_LAYERS}_maxpos${MAX_POSITION_EMBEDDINGS}}"
 NUM_PROMPTS="${NUM_PROMPTS:-1}"
@@ -52,6 +54,12 @@ ACTUAL_SGLANG_TORCH_PROFILE_PREFIX="${ACTUAL_SGLANG_TORCH_PROFILE_PREFIX:-actual
 ACTUAL_SGLANG_PROFILE_RID_PREFIX="${ACTUAL_SGLANG_PROFILE_RID_PREFIX:-actual_profile_probe}"
 ACTUAL_SGLANG_CUDA_TIMING_MODE="${ACTUAL_SGLANG_CUDA_TIMING_MODE:-off}"
 ACTUAL_SGLANG_STREAM="${ACTUAL_SGLANG_STREAM:-1}"
+EP_DISPATCH_ALGORITHM="${EP_DISPATCH_ALGORITHM:-}"
+INIT_EXPERT_LOCATION="${INIT_EXPERT_LOCATION:-}"
+EXPERT_DISTRIBUTION_RECORDER_MODE="${EXPERT_DISTRIBUTION_RECORDER_MODE:-}"
+EXPERT_DISTRIBUTION_RECORDER_BUFFER_SIZE="${EXPERT_DISTRIBUTION_RECORDER_BUFFER_SIZE:-}"
+ENABLE_EXPERT_DISTRIBUTION_METRICS="${ENABLE_EXPERT_DISTRIBUTION_METRICS:-0}"
+DISABLE_SHARED_EXPERTS_FUSION="${DISABLE_SHARED_EXPERTS_FUSION:-0}"
 HISIM_TRACE_BUFFER_SIZE="${HISIM_TRACE_BUFFER_SIZE:-64}"
 HISIM_TRACE_WARMUP_INDEX_PUT="${HISIM_TRACE_WARMUP_INDEX_PUT:-1}"
 HISIM_TRACE_WARMUP_PREFILL_WRITE="${HISIM_TRACE_WARMUP_PREFILL_WRITE:-1}"
@@ -59,6 +67,10 @@ HISIM_TRACE_MICRO_EVENTS="${HISIM_TRACE_MICRO_EVENTS:-1}"
 DISABLE_OVERLAP_SCHEDULE="${DISABLE_OVERLAP_SCHEDULE:-1}"
 DISABLE_CUDA_GRAPH="${DISABLE_CUDA_GRAPH:-1}"
 CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-64}"
+REAL_CUDA_VISIBLE_DEVICES="${REAL_CUDA_VISIBLE_DEVICES:-4}"
+CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-${REAL_CUDA_VISIBLE_DEVICES}}"
+SGLANG_ENABLE_JIT_DEEPGEMM="${SGLANG_ENABLE_JIT_DEEPGEMM:-0}"
+SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM="${SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM:-0}"
 FORCE_PREPARE_MODEL="${FORCE_PREPARE_MODEL:-0}"
 
 
@@ -96,12 +108,13 @@ mkdir -p "${ACTUAL_DIR}"
 mkdir -p "${CACHE_ROOT}"
 rm -f \
   "${ACTUAL_DIR}/client_metrics.jsonl" \
+  "${ACTUAL_DIR}/client_events.jsonl" \
   "${ACTUAL_DIR}/events.jsonl" \
   "${ACTUAL_DIR}/raw_events.jsonl" \
   "${ACTUAL_DIR}/requests.jsonl" \
   "${ACTUAL_DIR}/summary.json"
 
-export PYTHONPATH="${SCRIPT_DIR}:${HISIM_ROOT}/src:${SGLANG_ROOT}/python:${PYTHONPATH:-}"
+export PYTHONPATH="${SCRIPT_DIR}:${COMPARE_PACKAGE_ROOT}:${HISIM_ROOT}/src:${SGLANG_ROOT}/python:${PYTHONPATH:-}"
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${CACHE_ROOT}/xdg}"
 export HF_HOME="${HF_HOME:-${CACHE_ROOT}/hf}"
 export HF_HUB_CACHE="${HF_HUB_CACHE:-${HF_HOME}/hub}"
@@ -158,6 +171,12 @@ export ACTUAL_SGLANG_STREAM
 export DISABLE_OVERLAP_SCHEDULE
 export DISABLE_CUDA_GRAPH
 export CUDA_GRAPH_MAX_BS
+export REAL_CUDA_VISIBLE_DEVICES
+export CUDA_VISIBLE_DEVICES
+export SGLANG_ENABLE_JIT_DEEPGEMM
+export SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM
+export TP_SIZE
+export PYTHONDONTWRITEBYTECODE="${PYTHONDONTWRITEBYTECODE:-1}"
 
 "${PYTHON}" - "${ACTUAL_DIR}" <<'PY'
 import json
@@ -177,6 +196,12 @@ row = {
     "disable_overlap_schedule": os.environ.get("DISABLE_OVERLAP_SCHEDULE", "0") == "1",
     "disable_cuda_graph": os.environ.get("DISABLE_CUDA_GRAPH", "1") == "1",
     "cuda_graph_max_bs": int(os.environ.get("CUDA_GRAPH_MAX_BS", "64")),
+    "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
+    "real_cuda_visible_devices_default": os.environ.get("REAL_CUDA_VISIBLE_DEVICES", ""),
+    "sglang_enable_jit_deepgemm": os.environ.get("SGLANG_ENABLE_JIT_DEEPGEMM", ""),
+    "sglang_batch_invariant_ops_enable_mm_deepgemm": os.environ.get("SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM", ""),
+    "sglang_ep_dispatch_algorithm": os.environ.get("SGLANG_EP_DISPATCH_ALGORITHM", "fake"),
+    "sglang_disable_shared_experts_fusion": os.environ.get("SGLANG_DISABLE_SHARED_EXPERTS_FUSION", "1"),
     "hisim_sglang_cmp_sync_cuda": os.environ.get("HISIM_SGLANG_CMP_SYNC_CUDA", ""),
     "actual_sglang_cuda_timing_mode": os.environ.get("ACTUAL_SGLANG_CUDA_TIMING_MODE", ""),
     "actual_sglang_cuda_timing_enabled": os.environ.get("ACTUAL_SGLANG_CUDA_TIMING", "0") == "1",
@@ -221,10 +246,15 @@ CLIENT_STDERR="${ACTUAL_DIR}/client.stderr.log"
 
 echo "Launching SGLang server with internal HiSim trace sink"
 echo "Actual collect overlap: DISABLE_OVERLAP_SCHEDULE=${DISABLE_OVERLAP_SCHEDULE}, HISIM_SGLANG_CMP_SYNC_CUDA=${HISIM_SGLANG_CMP_SYNC_CUDA}, DISABLE_CUDA_GRAPH=${DISABLE_CUDA_GRAPH}, CUDA_GRAPH_MAX_BS=${CUDA_GRAPH_MAX_BS}"
+echo "Actual collect device: CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
+echo "Actual collect DeepGEMM: SGLANG_ENABLE_JIT_DEEPGEMM=${SGLANG_ENABLE_JIT_DEEPGEMM}, SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM=${SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM}"
 echo "Actual CUDA timing mode: ACTUAL_SGLANG_CUDA_TIMING_MODE=${ACTUAL_SGLANG_CUDA_TIMING_MODE}, SGLANG_HISIM_TRACE_CUDA_TIMING=${SGLANG_HISIM_TRACE_CUDA_TIMING}"
 echo "Actual collect warmup requests: ACTUAL_SGLANG_WARMUP_REQUESTS=${ACTUAL_SGLANG_WARMUP_REQUESTS}"
 echo "Actual collect flush after warmup: ACTUAL_SGLANG_FLUSH_CACHE_AFTER_WARMUP=${ACTUAL_SGLANG_FLUSH_CACHE_AFTER_WARMUP}"
 echo "Actual collect stream: ACTUAL_SGLANG_STREAM=${ACTUAL_SGLANG_STREAM}"
+echo "Actual collect EP dispatch: EP_DISPATCH_ALGORITHM=${EP_DISPATCH_ALGORITHM}, INIT_EXPERT_LOCATION=${INIT_EXPERT_LOCATION}"
+echo "Actual collect expert recorder: EXPERT_DISTRIBUTION_RECORDER_MODE=${EXPERT_DISTRIBUTION_RECORDER_MODE}, ENABLE_EXPERT_DISTRIBUTION_METRICS=${ENABLE_EXPERT_DISTRIBUTION_METRICS}"
+echo "Actual collect shared experts fusion: DISABLE_SHARED_EXPERTS_FUSION=${DISABLE_SHARED_EXPERTS_FUSION}"
 echo "Actual torch profiler probe: ACTUAL_SGLANG_TORCH_PROFILE=${ACTUAL_SGLANG_TORCH_PROFILE}, dir=${ACTUAL_SGLANG_TORCH_PROFILE_DIR}"
 echo "Actual trace ignored rid prefixes: SGLANG_HISIM_TRACE_IGNORE_RID_PREFIXES=${SGLANG_HISIM_TRACE_IGNORE_RID_PREFIXES}"
 SERVER_ARGS=(
@@ -248,6 +278,30 @@ if [[ "${DISABLE_CUDA_GRAPH}" == "1" ]]; then
   SERVER_ARGS+=(--disable-cuda-graph)
 else
   SERVER_ARGS+=(--cuda-graph-max-bs "${CUDA_GRAPH_MAX_BS}")
+fi
+
+if [[ -n "${SGLANG_EP_DISPATCH_ALGORITHM:-}" ]]; then
+  SERVER_ARGS+=(--ep-dispatch-algorithm "${SGLANG_EP_DISPATCH_ALGORITHM}")
+fi
+
+if [[ -n "${INIT_EXPERT_LOCATION}" ]]; then
+  SERVER_ARGS+=(--init-expert-location "${INIT_EXPERT_LOCATION}")
+fi
+
+if [[ -n "${EXPERT_DISTRIBUTION_RECORDER_MODE}" ]]; then
+  SERVER_ARGS+=(--expert-distribution-recorder-mode "${EXPERT_DISTRIBUTION_RECORDER_MODE}")
+fi
+
+if [[ -n "${EXPERT_DISTRIBUTION_RECORDER_BUFFER_SIZE}" ]]; then
+  SERVER_ARGS+=(--expert-distribution-recorder-buffer-size "${EXPERT_DISTRIBUTION_RECORDER_BUFFER_SIZE}")
+fi
+
+if [[ "${ENABLE_EXPERT_DISTRIBUTION_METRICS}" == "1" ]]; then
+  SERVER_ARGS+=(--enable-expert-distribution-metrics)
+fi
+
+if [[ "${SGLANG_DISABLE_SHARED_EXPERTS_FUSION:-0}" == "1" ]]; then
+  SERVER_ARGS+=(--disable-shared-experts-fusion)
 fi
 
 
@@ -275,7 +329,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
+server_ready_from_log() {
+  [[ -f "${SERVER_LOG}" ]] \
+    && grep -Eq "The server is fired up and ready|Application startup complete|Uvicorn running" "${SERVER_LOG}"
+}
+
 echo "Waiting for server at http://${HOST}:${PORT}"
+SERVER_READY=0
 for _ in $(seq 1 "${SERVER_READY_TIMEOUT}"); do
   if ! kill -0 "${SERVER_PID}" >/dev/null 2>&1; then
     echo "SGLang server exited before becoming ready. Tail of ${SERVER_LOG}:" >&2
@@ -283,13 +343,18 @@ for _ in $(seq 1 "${SERVER_READY_TIMEOUT}"); do
     wait "${SERVER_PID}" || true
     exit 1
   fi
-  if curl -sS --max-time 5 "http://${HOST}:${PORT}/get_server_info" -o /dev/null >/dev/null 2>&1; then
+  if server_ready_from_log; then
+    SERVER_READY=1
+    break
+  fi
+  if curl -fsS --connect-timeout 1 --max-time 2 "http://${HOST}:${PORT}/server_info" -o /dev/null >/dev/null 2>&1; then
+    SERVER_READY=1
     break
   fi
   sleep 1
 done
 
-if ! curl -sS --max-time 5 "http://${HOST}:${PORT}/get_server_info" -o /dev/null >/dev/null; then
+if [[ "${SERVER_READY}" != "1" ]]; then
   echo "Timed out waiting for SGLang server. Tail of ${SERVER_LOG}:" >&2
   tail -n 120 "${SERVER_LOG}" >&2 || true
   exit 1
@@ -297,23 +362,22 @@ fi
 
 case "${WORKLOAD_MODE}" in
   bench|bench_serving)
-    echo "Running SGLang bench_serving workload"
-    "${PYTHON}" -m sglang.bench_serving \
-      --backend sglang \
+    echo "Running local RPS /generate workload"
+    "${PYTHON}" "${SCRIPT_DIR}/rps_sglang_client.py" \
+      --source actual \
       --host "${HOST}" \
       --port "${PORT}" \
-      --model "${MODEL_DIR}" \
-      --tokenizer "${MODEL_DIR}" \
-      --dataset-name random \
+      --out-dir "${ACTUAL_DIR}" \
+      --model-dir "${MODEL_DIR}" \
       --num-prompts "${NUM_PROMPTS}" \
-      --random-input-len "${RANDOM_INPUT_LEN}" \
-      --random-output-len "${RANDOM_OUTPUT_LEN}" \
+      --input-len "${RANDOM_INPUT_LEN}" \
+      --output-len "${RANDOM_OUTPUT_LEN}" \
       --random-range-ratio "${RANDOM_RANGE_RATIO}" \
       --request-rate "${REQUEST_RATE}" \
       --warmup-requests "${BENCH_WARMUP_REQUESTS}" \
-      --extra-request-body '{"ignore_eos": true}' \
-      --output-file "${CLIENT_OUT}" \
-      --disable-tqdm
+      --request-id-prefix "bench_serving" \
+      --timeout "${CLIENT_TIMEOUT}" \
+      >"${CLIENT_STDOUT}" 2>"${CLIENT_STDERR}"
     ;;
 
   generate_batch|direct_batch)

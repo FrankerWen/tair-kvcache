@@ -57,12 +57,14 @@ graph TD
 - hisim: `/workspace/hisim_align/tair-kvcache/hisim`
 - SGLang: `/workspace/hisim_align/sglang`
 - 模型源: `/workspace/models/DeepSeek-V4-Flash-FP8`
+- align 源码: `/workspace/hisim_align/tair-kvcache/hisim/src/hisim/align`
+- 运行资产: `${ALIGN_RUNTIME_ROOT:-/workspace/hisim_align/hisim_sglang_align}`，只放 `.venv-hisim/` 和 `model_cache/` 等外部缓存
 - 输出: `/workspace/hisim_align/hisim_sglang_compare/<timestamp>`
 
 一键跑当前最小原型：
 
 ```bash
-cd /workspace/hisim_align/hisim_sglang_align
+cd /workspace/hisim_align/tair-kvcache/hisim/src/hisim/align
 bash run_align_pipeline.sh
 ```
 
@@ -77,7 +79,7 @@ bash run_align_pipeline.sh
 固定 batch 的 `/generate` 批量请求示例：
 
 ```bash
-cd /workspace/hisim_align/hisim_sglang_align
+cd /workspace/hisim_align/tair-kvcache/hisim/src/hisim/align
 
 WORKLOAD_MODE=generate_batch \
 BATCH_SIZE=8 \
@@ -97,7 +99,7 @@ SGLang 的 batch request 拆分、prefix cache 和 scheduler 路径。
 `bench_serving` 示例：
 
 ```bash
-cd /workspace/hisim_align/hisim_sglang_align
+cd /workspace/hisim_align/tair-kvcache/hisim/src/hisim/align
 
 WORKLOAD_MODE=bench_serving \
 NUM_PROMPTS=16 \
@@ -114,7 +116,7 @@ bash run_align_pipeline.sh
 scheduler 和 token budget 决定；如果要固定 batch conformance workload，优先使用
 `WORKLOAD_MODE=generate_batch`。
 
-脚本默认使用 `.venv-hisim/bin/python`、`--load-format dummy`、1 层浅层 config、internal trace warmup。
+脚本默认使用 `${ALIGN_RUNTIME_ROOT}/.venv-hisim/bin/python`、`--load-format dummy`、1 层浅层 config、internal trace warmup。
 actual `batch_forward` 会同时记录 host wall-clock 和 CUDA event forward timing。HiSim
 predictor/主 batch 时间轴优先使用 CUDA event duration；host wall-clock 保留为
 SGLang runtime/launch/调度开销诊断字段。`DISABLE_OVERLAP_SCHEDULE=1` 适合先做串行
@@ -163,13 +165,13 @@ internal trace warmup 默认覆盖 decode `req_to_token_pool.index_put` 和 pref
 `actual/events.jsonl`，不画进 `combined_trace.json`，也不参与 compare 时间轴。
 
 浅层模型配置默认写到稳定缓存目录
-`/workspace/hisim_align/hisim_sglang_align/model_cache/<model>_layers<num>_maxpos<maxpos>`，
+`${ALIGN_RUNTIME_ROOT}/model_cache/<model>_layers<num>_maxpos<maxpos>`，
 不会随 `RUN_ROOT` 变化。需要强制使用其他模型目录时再显式设置 `MODEL_DIR=...`。
 
 复用已有 actual trace，只重跑 HiSim replay 和 compare：
 
 ```bash
-cd /workspace/hisim_align/hisim_sglang_align
+cd /workspace/hisim_align/tair-kvcache/hisim/src/hisim/align
 RUN_ROOT=/workspace/hisim_align/hisim_sglang_compare/your_run \
 ACTUAL_DIR=/workspace/hisim_align/hisim_sglang_compare/your_run/actual \
 SKIP_COLLECT=1 \
@@ -179,7 +181,7 @@ bash run_align_pipeline.sh
 只重新生成 compare，不重跑 SGLang collect，也不重跑 HiSim replay：
 
 ```bash
-cd /workspace/hisim_align/hisim_sglang_align
+cd /workspace/hisim_align/tair-kvcache/hisim/src/hisim/align
 RUN_ROOT=/workspace/hisim_align/hisim_sglang_compare/your_run \
 ACTUAL_DIR=/workspace/hisim_align/hisim_sglang_compare/your_run/actual \
 HISIM_DIR=/workspace/hisim_align/hisim_sglang_compare/your_run/hisim_real \
