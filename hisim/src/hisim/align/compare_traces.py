@@ -6,6 +6,7 @@ import base64
 from collections import Counter
 import gzip
 import json
+import math
 from pathlib import Path
 import re
 from statistics import mean
@@ -2346,6 +2347,38 @@ def stdout_pair_mape(
     }
 
 
+def pair_mape_from_metrics(
+    *,
+    baseline: str,
+    prediction: str,
+    baseline_metrics: dict[str, Any],
+    prediction_metrics: dict[str, Any],
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    metrics: dict[str, Any] = {}
+    values: list[float] = []
+    for key in STDOUT_MAPE_KEYS:
+        baseline_value = baseline_metrics.get(key)
+        prediction_value = prediction_metrics.get(key)
+        mape = metric_mape_percent(prediction_value, baseline_value)
+        if mape is not None:
+            values.append(mape)
+        metrics[key] = {
+            baseline: baseline_value,
+            prediction: prediction_value,
+            "mape_percent": mape,
+        }
+    out = {
+        "baseline": baseline,
+        "prediction": prediction,
+        "metrics": metrics,
+        "mean_mape_percent": mean(values) if values else None,
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
 def raw_hisim_stdout_mape(sections: dict[str, Any]) -> dict[str, Any]:
     return stdout_pair_mape(sections, baseline="raw", prediction="hisim")
 
@@ -2373,6 +2406,220 @@ def write_stdout_mape_report(
                 f"{prediction}=`{row.get(prediction)}`, "
                 f"mape_percent=`{row.get('mape_percent')}`\n"
             )
+
+
+def _safe_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        value_f = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value_f):
+        return None
+    return value_f
+
+
+def _safe_int(value: Any) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def summarize_client_visible_prediction(
+    *,
+    actual_dir: Path,
+    hisim_dir: Path,
+    overhead_source: str = "actual_measured_client_server_envelope",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Project HiSim request latencies into the client-visible benchmark domain.
+
+    The replay request timeline is server-side. For completed actual requests we can
+    measure the client->server ingress delay and server-finish->client-done drain,
+    then add those boundary costs to the predicted HiSim/AIC server timeline. This
+    keeps batch/operator diagnostics unchanged while making the primary request MAPE
+    comparable to SGLang bench/client metrics.
+    """
+
+    actual_client_by_rid = load_actual_client_metrics(actual_dir)
+    actual_request_by_rid = {
+        str(row.get("rid")): row
+        for row in event_log.load_jsonl(actual_dir / "requests.jsonl")
+        if row.get("rid") is not None
+    }
+    hisim_rows = event_log.load_jsonl(hisim_dir / "request.jsonl")
+
+    e2e: list[float] = []
+    ttft: list[float] = []
+    tpot: list[float] = []
+    itl: list[float] = []
+    client_starts: list[float] = []
+    client_dones: list[float] = []
+    ingress_values: list[float] = []
+    drain_values: list[float] = []
+    server_e2e_values: list[float] = []
+    predicted_server_e2e_values: list[float] = []
+    total_input = 0
+    total_output = 0
+    missing_client = 0
+    missing_request = 0
+    invalid_rows = 0
+
+    for row in hisim_rows:
+        rid = str(row.get("rid", ""))
+        client = actual_client_by_rid.get(rid)
+        actual_req = actual_request_by_rid.get(rid)
+        if not client:
+            missing_client += 1
+            continue
+        if not actual_req:
+            missing_request += 1
+            continue
+
+        client_e2e = _safe_float(client.get("e2e_latency"))
+        client_start = _safe_float(client.get("request_start_ts"))
+        response_ts = _safe_float(client.get("response_sent_to_client_ts"))
+        if client_start is None and response_ts is not None and client_e2e is not None:
+            client_start = response_ts - client_e2e
+
+        actual_created = _safe_float(actual_req.get("timestamp"))
+        actual_finish = _safe_float(actual_req.get("finish_time"))
+        gen_latencies_raw = row.get("gen_token_latencies") or []
+        try:
+            gen_latencies = [float(x or 0.0) for x in gen_latencies_raw]
+        except (TypeError, ValueError):
+            gen_latencies = []
+        if (
+            client_start is None
+            or client_e2e is None
+            or actual_created is None
+            or actual_finish is None
+            or not gen_latencies
+        ):
+            invalid_rows += 1
+            continue
+
+        output_len = (
+            _safe_int(row.get("output_length"))
+            or _safe_int(actual_req.get("requested_output_length"))
+            or _safe_int(actual_req.get("output_length"))
+            or len(gen_latencies)
+        )
+        input_len = _safe_int(row.get("input_length")) or _safe_int(actual_req.get("input_length")) or 0
+
+        ingress_s = max(0.0, actual_created - client_start)
+        client_done = client_start + client_e2e
+        drain_s = max(0.0, client_done - actual_finish)
+        predicted_server_e2e = sum(gen_latencies)
+        predicted_ttft = ingress_s + gen_latencies[0]
+        predicted_e2e = ingress_s + predicted_server_e2e + drain_s
+
+        if output_len > 1:
+            predicted_tpot = max(0.0, predicted_e2e - predicted_ttft) / (output_len - 1)
+            tpot.append(predicted_tpot)
+            itl.append(predicted_tpot)
+
+        e2e.append(predicted_e2e)
+        ttft.append(predicted_ttft)
+        client_starts.append(client_start)
+        client_dones.append(client_start + predicted_e2e)
+        ingress_values.append(ingress_s)
+        drain_values.append(drain_s)
+        server_e2e_values.append(max(0.0, actual_finish - actual_created))
+        predicted_server_e2e_values.append(predicted_server_e2e)
+        total_input += int(input_len or 0)
+        total_output += int(output_len or 0)
+
+    duration = (
+        max(client_dones) - min(client_starts)
+        if client_starts and client_dones and max(client_dones) >= min(client_starts)
+        else None
+    )
+    metrics = {
+        "completed": len(e2e),
+        "num_requests": len(e2e),
+        "duration": duration,
+        "total_input": total_input or None,
+        "total_output": total_output or None,
+        "request_throughput": None if duration is None or duration <= 0 else len(e2e) / duration,
+        "input_throughput": None if duration is None or duration <= 0 else total_input / duration,
+        "output_throughput": None if duration is None or duration <= 0 else total_output / duration,
+        "mean_e2e_latency_ms": ms_or_none(mean_or_none(e2e)),
+        "mean_ttft_ms": ms_or_none(mean_or_none(ttft)),
+        "mean_tpot_ms": ms_or_none(mean_or_none(tpot)),
+        "mean_itl_ms": ms_or_none(mean_or_none(itl)),
+    }
+    decomposition = {
+        "schema": "hisim_client_visible_prediction.v1",
+        "overhead_source": overhead_source,
+        "hisim_dir": str(hisim_dir),
+        "matched_request_count": len(e2e),
+        "hisim_request_count": len(hisim_rows),
+        "missing_client_metrics_count": missing_client,
+        "missing_actual_request_count": missing_request,
+        "invalid_row_count": invalid_rows,
+        "mean_ingress_delay_s": mean_or_none(ingress_values),
+        "mean_server_finish_to_client_done_drain_s": mean_or_none(drain_values),
+        "mean_actual_server_e2e_s": mean_or_none(server_e2e_values),
+        "mean_predicted_server_e2e_s": mean_or_none(predicted_server_e2e_values),
+        "metrics": metrics,
+    }
+    return metrics, decomposition
+
+
+def write_client_visible_mape_reports(
+    out_dir: Path,
+    *,
+    actual_dir: Path,
+    raw_dir: Path | None,
+    hisim_dir: Path,
+    sections: dict[str, Any],
+) -> None:
+    hisim_client_metrics, decomposition = summarize_client_visible_prediction(
+        actual_dir=actual_dir,
+        hisim_dir=hisim_dir,
+    )
+    with (out_dir / "client_time_domain_decomposition.json").open("w", encoding="utf-8") as f:
+        json.dump(decomposition, f, ensure_ascii=False, indent=2, sort_keys=True)
+        f.write("\n")
+
+    actual_metrics = (sections.get("actual") or {}).get("stdout_metrics") or {}
+    write_stdout_mape_report(
+        out_dir,
+        stem="actual_hisim_client_mape",
+        title="Actual vs HiSim Client-Visible MAPE",
+        mape=pair_mape_from_metrics(
+            baseline="actual",
+            prediction="hisim",
+            baseline_metrics=actual_metrics,
+            prediction_metrics=hisim_client_metrics,
+            extra={
+                "prediction_time_domain": "client_visible",
+                "client_overhead_source": decomposition.get("overhead_source"),
+            },
+        ),
+    )
+    if raw_dir is not None and "raw" in sections:
+        raw_metrics = (sections.get("raw") or {}).get("stdout_metrics") or {}
+        write_stdout_mape_report(
+            out_dir,
+            stem="raw_hisim_client_mape",
+            title="Raw vs HiSim Client-Visible MAPE",
+            mape=pair_mape_from_metrics(
+                baseline="raw",
+                prediction="hisim",
+                baseline_metrics=raw_metrics,
+                prediction_metrics=hisim_client_metrics,
+                extra={
+                    "prediction_time_domain": "client_visible",
+                    "client_overhead_source": decomposition.get("overhead_source"),
+                    "raw_client_overhead_note": "prediction uses actual measured client/server boundary envelope",
+                },
+            ),
+        )
 
 
 def write_stdout_trace_summary_compare(
@@ -2465,6 +2712,14 @@ def write_stdout_trace_summary_compare(
             title="Raw vs Actual Stdout MAPE",
             mape=stdout_pair_mape(sections, baseline="raw", prediction="actual"),
         )
+
+    write_client_visible_mape_reports(
+        out_dir,
+        actual_dir=actual_dir,
+        raw_dir=raw_dir,
+        hisim_dir=hisim_dir,
+        sections=sections,
+    )
 
     return sections
 

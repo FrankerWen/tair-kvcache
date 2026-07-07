@@ -100,11 +100,11 @@ METRIC_LABELS = {
 }
 
 def selected_mape_filename(mape_use_raw: bool) -> str:
-    return "raw_hisim_stdout_mape.json" if mape_use_raw else "actual_hisim_stdout_mape.json"
+    return "raw_hisim_client_mape.json" if mape_use_raw else "actual_hisim_client_mape.json"
 
 
 def selected_aic_mape_filename(mape_use_raw: bool) -> str:
-    return "raw_hisim_aic_stdout_mape.json" if mape_use_raw else "actual_hisim_aic_stdout_mape.json"
+    return "raw_hisim_aic_client_mape.json" if mape_use_raw else "actual_hisim_aic_client_mape.json"
 
 
 def selected_compare_dir(aic: bool = False) -> str:
@@ -727,7 +727,7 @@ def generate_mape_markdown_table(
     pair_label=None,
 ):
     method = METHODS[method_key]
-    pair = pair_label or ("Raw vs HiSim" if mape_use_raw else "Actual vs HiSim")
+    pair = pair_label or ("Raw vs HiSim (Client-Visible)" if mape_use_raw else "Actual vs HiSim (Client-Visible)")
     md = f"### {pair} MAPE Summary Table for {method_key.replace('_', ' ').title()} Sweep\n\n"
     
     md += "| Scenario | Metric | " + " | ".join(f"{method['xlabel']}={pt}" for pt in sweep_points) + " | Average MAPE |\n"
@@ -1107,7 +1107,11 @@ def main():
                 sweep_points,
                 target_scenarios=target_scenarios,
                 mape_use_raw=args.MAPE_use_raw,
-                pair_label="Raw vs AIC-HiSim" if args.MAPE_use_raw else "Actual vs AIC-HiSim",
+                pair_label=(
+                    "Raw vs AIC-HiSim (Client-Visible)"
+                    if args.MAPE_use_raw
+                    else "Actual vs AIC-HiSim (Client-Visible)"
+                ),
             )
             md_content += "\n"
         if args.MAPE_use_raw and actual_hisim_results and results_have_method_data(

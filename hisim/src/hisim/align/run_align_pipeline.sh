@@ -625,6 +625,8 @@ compare_dir = Path(sys.argv[1])
 for src_name, dst_name in (
     ("raw_hisim_stdout_mape.json", "raw_hisim_aic_stdout_mape.json"),
     ("actual_hisim_stdout_mape.json", "actual_hisim_aic_stdout_mape.json"),
+    ("raw_hisim_client_mape.json", "raw_hisim_aic_client_mape.json"),
+    ("actual_hisim_client_mape.json", "actual_hisim_aic_client_mape.json"),
 ):
     src = compare_dir / src_name
     if not src.exists():

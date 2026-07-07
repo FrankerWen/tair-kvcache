@@ -18,3 +18,4 @@ compile_commands.json
 stub_source
 hisim/src/hisim/align/sweep_checks/
 hisim/src/hisim/align/sweep_results_aic.json
+hisim/src/hisim/align/sweep_results.json
