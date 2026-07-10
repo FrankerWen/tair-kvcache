@@ -185,7 +185,7 @@ class ConfigManager:
         predictor_config = config.get("predictor", {})
         if predictor_config.get("name") == "aiconfigurator":
             predictor_model_path = predictor_config.get("model_path")
-            if predictor_model_path and not getattr(model, "model_path", None):
+            if predictor_model_path:
                 model.model_path = predictor_model_path
             device_name = predictor_config.get("device_name")
             hw.name = device_name

@@ -28,6 +28,9 @@ RANDOM_INPUT_LEN="${RANDOM_INPUT_LEN:-16}"
 RANDOM_OUTPUT_LEN="${RANDOM_OUTPUT_LEN:-2}"
 RANDOM_RANGE_RATIO="${RANDOM_RANGE_RATIO:-1.0}"
 BENCH_WARMUP_REQUESTS="${BENCH_WARMUP_REQUESTS:-0}"
+BENCH_DATASET_PATH="${BENCH_DATASET_PATH:-${RUN_ROOT}/bench_serving_dataset.jsonl}"
+BENCH_REQUEST_ID_PREFIX="${BENCH_REQUEST_ID_PREFIX:-bench_serving}"
+BENCH_SEED="${BENCH_SEED:-1}"
 BATCH_SIZE="${BATCH_SIZE:-}"
 GENERATE_BATCH_SIZE="${GENERATE_BATCH_SIZE:-${BATCH_SIZE:-${NUM_PROMPTS}}}"
 GENERATE_INPUT_LEN="${GENERATE_INPUT_LEN:-${RANDOM_INPUT_LEN}}"
@@ -44,7 +47,7 @@ SERVER_READY_TIMEOUT="${SERVER_READY_TIMEOUT:-180}"
 CLIENT_TIMEOUT="${CLIENT_TIMEOUT:-120}"
 WORKLOAD_MODE="${WORKLOAD_MODE:-direct}"
 DIRECT_PROMPT="${DIRECT_PROMPT:-The capital of France is}"
-ACTUAL_SGLANG_WARMUP_REQUESTS="${ACTUAL_SGLANG_WARMUP_REQUESTS:-1}"
+ACTUAL_SGLANG_WARMUP_REQUESTS="${ACTUAL_SGLANG_WARMUP_REQUESTS:-3}"
 ACTUAL_SGLANG_FLUSH_CACHE_AFTER_WARMUP="${ACTUAL_SGLANG_FLUSH_CACHE_AFTER_WARMUP:-1}"
 ACTUAL_SGLANG_WARMUP_RID_PREFIX="${ACTUAL_SGLANG_WARMUP_RID_PREFIX:-actual_warmup}"
 ACTUAL_SGLANG_TORCH_PROFILE="${ACTUAL_SGLANG_TORCH_PROFILE:-1}"
@@ -102,6 +105,92 @@ model_ready() {
     && [[ -f "${MODEL_DIR}/tokenizer.json" ]] \
     && [[ -f "${MODEL_DIR}/tokenizer_config.json" ]] \
     && [[ -f "${MODEL_DIR}/modeling_deepseek.py" ]]
+}
+
+write_bench_serving_dataset() {
+  "${PYTHON}" - "${BENCH_DATASET_PATH}" "${MODEL_DIR}" "${NUM_PROMPTS}" "${GENERATE_INPUT_LEN}" "${GENERATE_OUTPUT_LEN}" "${GENERATE_SHARED_PREFIX_LEN}" "${REQUEST_RATE}" "${GENERATE_TOKEN_BASE}" "${BENCH_REQUEST_ID_PREFIX}" "${BENCH_SEED}" "${RANDOM_RANGE_RATIO}" <<'PY'
+import json
+import math
+import random
+import sys
+from pathlib import Path
+
+out_path = Path(sys.argv[1])
+model_dir = Path(sys.argv[2])
+num_prompts = int(sys.argv[3])
+input_len = int(sys.argv[4])
+output_len = int(sys.argv[5])
+prefix_len = int(sys.argv[6])
+request_rate_raw = sys.argv[7]
+token_base = int(sys.argv[8])
+rid_prefix = sys.argv[9]
+seed = int(sys.argv[10])
+range_ratio = float(sys.argv[11])
+
+if num_prompts <= 0:
+    raise SystemExit("NUM_PROMPTS must be > 0")
+if input_len <= 0:
+    raise SystemExit("GENERATE_INPUT_LEN must be > 0")
+if output_len < 0:
+    raise SystemExit("GENERATE_OUTPUT_LEN must be >= 0")
+if prefix_len < 0 or prefix_len > input_len:
+    raise SystemExit("GENERATE_SHARED_PREFIX_LEN must be in [0, GENERATE_INPUT_LEN]")
+
+config_path = model_dir / "config.json"
+if config_path.exists():
+    with config_path.open("r", encoding="utf-8") as f:
+        vocab_size = int(json.load(f).get("vocab_size", 32000))
+else:
+    vocab_size = 32000
+max_token_id = max(vocab_size - 1, 1)
+
+def token(seed_value: int) -> int:
+    return 1 + (seed_value % max_token_id)
+
+def varied_length(target: int, rng: random.Random) -> int:
+    if range_ratio >= 1.0:
+        return target
+    low = max(1, int(target * max(0.0, range_ratio)))
+    return rng.randint(low, max(low, target))
+
+if request_rate_raw.lower() == "inf":
+    request_rate = math.inf
+else:
+    request_rate = float(request_rate_raw)
+
+arrival_rng = random.Random(seed)
+timestamps = []
+current_s = 0.0
+for idx in range(num_prompts):
+    timestamps.append(current_s)
+    if idx != num_prompts - 1 and not math.isinf(request_rate):
+        if request_rate <= 0:
+            raise SystemExit("REQUEST_RATE must be > 0 or inf")
+        current_s += arrival_rng.expovariate(request_rate)
+
+length_rng = random.Random(seed + 1)
+shared_prefix = [token(token_base + idx) for idx in range(prefix_len)]
+out_path.parent.mkdir(parents=True, exist_ok=True)
+with out_path.open("w", encoding="utf-8") as f:
+    for req_idx in range(num_prompts):
+        row_input_len = varied_length(input_len, length_rng)
+        row_output_len = varied_length(output_len, length_rng)
+        row_prefix_len = min(prefix_len, row_input_len)
+        row_shared_prefix = shared_prefix[:row_prefix_len]
+        suffix_len = row_input_len - row_prefix_len
+        suffix_base = token_base + 100_000 + req_idx * max(suffix_len, 1)
+        suffix = [token(suffix_base + offset) for offset in range(suffix_len)]
+        row = {
+            "rid": f"{rid_prefix}_{req_idx:06d}",
+            "timestamp": timestamps[req_idx],
+            "input_length": row_input_len,
+            "output_length": row_output_len,
+            "input_ids": row_shared_prefix + suffix,
+            "output_ids": [],
+            "final_prefix_cache_len": row_prefix_len,
+        }
+        f.write(json.dumps(row, sort_keys=True) + "\n")
+PY
 }
 
 mkdir -p "${ACTUAL_DIR}"
@@ -362,21 +451,35 @@ fi
 
 case "${WORKLOAD_MODE}" in
   bench|bench_serving)
-    echo "Running local RPS /generate workload"
-    "${PYTHON}" "${SCRIPT_DIR}/rps_sglang_client.py" \
-      --source actual \
-      --host "${HOST}" \
-      --port "${PORT}" \
-      --out-dir "${ACTUAL_DIR}" \
-      --model-dir "${MODEL_DIR}" \
-      --num-prompts "${NUM_PROMPTS}" \
-      --input-len "${RANDOM_INPUT_LEN}" \
-      --output-len "${RANDOM_OUTPUT_LEN}" \
-      --random-range-ratio "${RANDOM_RANGE_RATIO}" \
-      --request-rate "${REQUEST_RATE}" \
-      --warmup-requests "${BENCH_WARMUP_REQUESTS}" \
-      --request-id-prefix "bench_serving" \
-      --timeout "${CLIENT_TIMEOUT}" \
+    echo "Running bench_serving normal workload"
+    write_bench_serving_dataset
+    ACTUAL_BENCH_ARGS=(
+      -m hisim.simulation.bench_serving
+      --bench-mode normal
+      --backend sglang
+      --host "${HOST}"
+      --port "${PORT}"
+      --model "${MODEL_DIR}"
+      --tokenizer "${MODEL_DIR}"
+      --dataset-name hisim-collection
+      --dataset-path "${BENCH_DATASET_PATH}"
+      --num-prompts "${NUM_PROMPTS}"
+      --request-rate "${REQUEST_RATE}"
+      --warmup-requests "${ACTUAL_SGLANG_WARMUP_REQUESTS}"
+      --warmup-rid-prefix "${ACTUAL_SGLANG_WARMUP_RID_PREFIX}"
+      --request-id-prefix "${BENCH_REQUEST_ID_PREFIX}"
+      --use-trace-timestamps
+      --disable-tqdm
+      --output-details
+      --output-file "${CLIENT_OUT}"
+    )
+    if [[ "${ACTUAL_SGLANG_FLUSH_CACHE_AFTER_WARMUP}" == "1" ]]; then
+      ACTUAL_BENCH_ARGS+=(--flush-cache)
+    fi
+    if [[ "${ACTUAL_SGLANG_STREAM}" != "1" ]]; then
+      ACTUAL_BENCH_ARGS+=(--disable-stream)
+    fi
+    "${PYTHON}" "${ACTUAL_BENCH_ARGS[@]}" \
       >"${CLIENT_STDOUT}" 2>"${CLIENT_STDERR}"
     ;;
 

@@ -68,7 +68,7 @@ GENERATE_OUTPUT_LEN="${GENERATE_OUTPUT_LEN:-${RANDOM_OUTPUT_LEN}}"
 GENERATE_SHARED_PREFIX_LEN="${GENERATE_SHARED_PREFIX_LEN:-${PREFIX_LEN:-0}}"
 GENERATE_TOKEN_BASE="${GENERATE_TOKEN_BASE:-1000}"
 GENERATE_REQUEST_ID_PREFIX="${GENERATE_REQUEST_ID_PREFIX:-generate_batch}"
-ACTUAL_SGLANG_WARMUP_REQUESTS="${ACTUAL_SGLANG_WARMUP_REQUESTS:-1}"
+ACTUAL_SGLANG_WARMUP_REQUESTS="${ACTUAL_SGLANG_WARMUP_REQUESTS:-3}"
 ACTUAL_SGLANG_FLUSH_CACHE_AFTER_WARMUP="${ACTUAL_SGLANG_FLUSH_CACHE_AFTER_WARMUP:-1}"
 ACTUAL_SGLANG_WARMUP_RID_PREFIX="${ACTUAL_SGLANG_WARMUP_RID_PREFIX:-actual_warmup}"
 ACTUAL_SGLANG_CUDA_TIMING_MODE="${ACTUAL_SGLANG_CUDA_TIMING_MODE:-off}"
@@ -102,7 +102,7 @@ SKIP_AIC_COMPARE="${SKIP_AIC_COMPARE:-${SKIP_COMPARE}}"
 MAPE_USE_RAW="${MAPE_USE_RAW:-1}"
 RAW_SGLANG_COLLECT="${RAW_SGLANG_COLLECT:-${MAPE_USE_RAW}}"
 SKIP_RAW_SGLANG_COLLECT="${SKIP_RAW_SGLANG_COLLECT:-0}"
-RAW_SGLANG_WARMUP_REQUESTS="${RAW_SGLANG_WARMUP_REQUESTS:-1}"
+RAW_SGLANG_WARMUP_REQUESTS="${RAW_SGLANG_WARMUP_REQUESTS:-3}"
 RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP="${RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP:-1}"
 RAW_SGLANG_STREAM="${RAW_SGLANG_STREAM:-1}"
 HISIM_OFFLINE_EVENT_REPLAY="${HISIM_OFFLINE_EVENT_REPLAY:-0}"
@@ -656,6 +656,32 @@ PY
       2>"${AIC_COMPARE_DIR}/op_breakdown_visual.stderr.log" || \
       echo "[pipeline] AIC op breakdown visualization failed; see ${AIC_COMPARE_DIR}/op_breakdown_visual.stderr.log"
   fi
+  "${PYTHON}" - "${AIC_COMPARE_DIR}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+compare_dir = Path(sys.argv[1])
+for name in (
+    "raw_hisim_aic_stdout_mape.json",
+    "actual_hisim_aic_stdout_mape.json",
+    "raw_hisim_aic_client_mape.json",
+    "actual_hisim_aic_client_mape.json",
+):
+    path = compare_dir / name
+    if not path.exists():
+        continue
+    data = json.loads(path.read_text(encoding="utf-8"))
+    old_prediction = data.get("prediction", "hisim")
+    data["prediction"] = "hisim_aic"
+    data["prediction_source"] = "hisim_aic"
+    for row in (data.get("metrics") or {}).values():
+        if old_prediction in row and "hisim_aic" not in row:
+            row["hisim_aic"] = row.pop(old_prediction)
+        elif "hisim" in row and "hisim_aic" not in row:
+            row["hisim_aic"] = row.pop("hisim")
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+PY
 fi
 
 for SUMMARY_COMPARE_DIR in "${COMPARE_DIR}" "${AIC_COMPARE_DIR}"; do

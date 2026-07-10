@@ -845,13 +845,18 @@ def main() -> None:
     print_stdout_summary(
         "raw_sglang",
         out_dir,
-        build_stdout_metrics(
+        summary_metrics := build_stdout_metrics(
             rid_list=rid_list,
             duration_s=duration_s,
             result=result,
             response_payload=response_payload,
         ),
     )
+    with (out_dir / "summary.json").open("w", encoding="utf-8") as f:
+        json.dump(summary_metrics, f, ensure_ascii=False, indent=2, sort_keys=True)
+        f.write("\n")
+    with metrics_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(summary_metrics, ensure_ascii=False, sort_keys=True) + "\n")
 
     print(
         json.dumps(

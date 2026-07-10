@@ -1836,6 +1836,8 @@ def write_actual_request_summary_trace(
             client_start_s = float(client_response_ts) - float(client_e2e) - base_s
         else:
             client_start_s = None
+        if client_start_s is None and request_created is not None:
+            client_start_s = float(request_created) - base_s
 
         if client_start_s is not None and client_start_s >= 0 and client_e2e is not None and float(client_e2e) >= 0:
             events.append(
@@ -2479,14 +2481,17 @@ def summarize_client_visible_prediction(
             missing_request += 1
             continue
 
+        actual_created = _safe_float(actual_req.get("timestamp"))
+        actual_finish = _safe_float(actual_req.get("finish_time"))
         client_e2e = _safe_float(client.get("e2e_latency"))
         client_start = _safe_float(client.get("request_start_ts"))
         response_ts = _safe_float(client.get("response_sent_to_client_ts"))
         if client_start is None and response_ts is not None and client_e2e is not None:
             client_start = response_ts - client_e2e
-
-        actual_created = _safe_float(actual_req.get("timestamp"))
-        actual_finish = _safe_float(actual_req.get("finish_time"))
+        if client_start is None and actual_created is not None:
+            client_start = actual_created
+        if response_ts is None and client_start is not None and client_e2e is not None:
+            response_ts = client_start + client_e2e
         gen_latencies_raw = row.get("gen_token_latencies") or []
         try:
             gen_latencies = [float(x or 0.0) for x in gen_latencies_raw]
@@ -2622,6 +2627,400 @@ def write_client_visible_mape_reports(
         )
 
 
+def _json_file(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _request_rows_by_rid(path: Path) -> dict[str, dict[str, Any]]:
+    return {
+        str(row.get("rid")): row
+        for row in event_log.load_jsonl(path)
+        if isinstance(row, dict) and row.get("rid") is not None
+    }
+
+
+def _first_token_events_by_rid(actual_dir: Path, event_name: str, field: str) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for row in event_log.load_jsonl(actual_dir / "events.jsonl"):
+        if not isinstance(row, dict) or row.get("event") != event_name:
+            continue
+        rid = str(row.get("rid", ""))
+        value = _safe_float(row.get(field) or row.get("ts"))
+        if not rid or value is None:
+            continue
+        prev = out.get(rid)
+        if prev is None or value < prev:
+            out[rid] = value
+    return out
+
+
+def _mean_ms(values: list[float]) -> float | None:
+    return ms_or_none(mean_or_none(values))
+
+
+def _metric_delta_ms(
+    metrics: dict[str, Any],
+    *,
+    left: str,
+    right: str,
+    metric: str,
+) -> float | None:
+    row = (metrics.get(metric) or {}) if isinstance(metrics, dict) else {}
+    left_v = _safe_float(row.get(left))
+    right_v = _safe_float(row.get(right))
+    if left_v is None or right_v is None:
+        return None
+    return right_v - left_v
+
+
+def _batch_duration_layer(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    by_mode: dict[str, dict[str, Any]] = {}
+    total_actual = 0.0
+    total_pred = 0.0
+    total_host_overhead = 0.0
+    host_overhead_count = 0
+    cuda_timing_count = 0
+    for row in rows:
+        mode = str(row.get("mode_actual") or row.get("mode") or "UNKNOWN")
+        actual_s = _safe_float(row.get("actual_duration_s")) or 0.0
+        pred_s = _safe_float(row.get("hisim_duration_s")) or 0.0
+        item = by_mode.setdefault(
+            mode,
+            {
+                "batch_count": 0,
+                "actual_duration_s": 0.0,
+                "predicted_duration_s": 0.0,
+                "predicted_minus_actual_s": 0.0,
+            },
+        )
+        item["batch_count"] += 1
+        item["actual_duration_s"] += actual_s
+        item["predicted_duration_s"] += pred_s
+        item["predicted_minus_actual_s"] += pred_s - actual_s
+        total_actual += actual_s
+        total_pred += pred_s
+
+        raw = row.get("actual_raw") or {}
+        if isinstance(raw, dict):
+            host_s = _safe_float(raw.get("host_duration_s"))
+            cuda_s = _safe_float(raw.get("duration_cuda_s"))
+            if bool(raw.get("cuda_timing_enabled")) and cuda_s is not None:
+                cuda_timing_count += 1
+            if host_s is not None and cuda_s is not None:
+                total_host_overhead += max(0.0, host_s - cuda_s)
+                host_overhead_count += 1
+
+    for item in by_mode.values():
+        actual = item["actual_duration_s"]
+        pred = item["predicted_duration_s"]
+        item["actual_duration_ms"] = actual * 1000.0
+        item["predicted_duration_ms"] = pred * 1000.0
+        item["predicted_minus_actual_ms"] = (pred - actual) * 1000.0
+        item["predicted_over_actual"] = None if actual <= 0 else pred / actual
+
+    return {
+        "batch_count": len(rows),
+        "actual_total_batch_time_s": total_actual,
+        "predicted_total_batch_time_s": total_pred,
+        "predicted_minus_actual_batch_time_s": total_pred - total_actual,
+        "predicted_minus_actual_batch_time_ms": (total_pred - total_actual) * 1000.0,
+        "predicted_over_actual": None if total_actual <= 0 else total_pred / total_actual,
+        "actual_host_minus_cuda_overhead_s": total_host_overhead,
+        "actual_host_minus_cuda_overhead_ms": total_host_overhead * 1000.0,
+        "actual_host_minus_cuda_batch_count": host_overhead_count,
+        "actual_cuda_timing_batch_count": cuda_timing_count,
+        "batch_duration_reliability": "cuda_timing"
+        if cuda_timing_count > 0
+        else "host_timing_only",
+        "by_mode": by_mode,
+    }
+
+
+def _log_warning_counts(path: Path) -> dict[str, int]:
+    if not path.exists():
+        return {
+            "aic_oom_warning_count": 0,
+            "aic_skipping_interpolation_count": 0,
+        }
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    return {
+        "aic_oom_warning_count": text.count("Out of memory detected during estimation"),
+        "aic_skipping_interpolation_count": text.count("Skipping interpolation"),
+    }
+
+
+def build_error_attribution(
+    *,
+    actual_dir: Path,
+    raw_dir: Path | None,
+    hisim_dir: Path,
+    out_dir: Path,
+    batch_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    actual_client_by_rid = load_actual_client_metrics(actual_dir)
+    raw_client_by_rid = load_actual_client_metrics(raw_dir) if raw_dir is not None else {}
+    actual_req_by_rid = _request_rows_by_rid(actual_dir / "requests.jsonl")
+    hisim_by_rid = _request_rows_by_rid(hisim_dir / "request.jsonl")
+    ready_event_by_rid = _first_token_events_by_rid(
+        actual_dir,
+        "request_first_token_ready",
+        "first_token_ready_time",
+    )
+    sent_event_by_rid = _first_token_events_by_rid(
+        actual_dir,
+        "request_first_token_sent",
+        "first_token_sent_time",
+    )
+
+    ingress_s: list[float] = []
+    server_finish_to_client_done_s: list[float] = []
+    queue_admission_s: list[float] = []
+    first_ready_from_server_s: list[float] = []
+    queue_end_to_first_ready_s: list[float] = []
+    first_ready_to_sent_s: list[float] = []
+    first_sent_to_client_seen_s: list[float] = []
+    first_token_boundary_residual_s: list[float] = []
+    first_token_actual_minus_pred_s: list[float] = []
+    first_ready_minus_pred_s: list[float] = []
+    matched = 0
+    ready_seen = 0
+    sent_seen = 0
+
+    for rid, client in actual_client_by_rid.items():
+        actual_req = actual_req_by_rid.get(rid)
+        hisim_req = hisim_by_rid.get(rid)
+        if not actual_req:
+            continue
+        client_start = _safe_float(client.get("request_start_ts"))
+        client_e2e = _safe_float(client.get("e2e_latency"))
+        client_ttft = _safe_float(client.get("first_token_latency") or client.get("first_byte_latency"))
+        actual_created = _safe_float(actual_req.get("timestamp"))
+        actual_finish = _safe_float(actual_req.get("finish_time"))
+        if client_start is None and actual_created is not None:
+            client_start = actual_created
+        queue_end = _safe_float(actual_req.get("queue_end"))
+        ready = _safe_float(actual_req.get("first_token_ready_time"))
+        if ready is None or ready <= 0:
+            ready = ready_event_by_rid.get(rid)
+        sent = _safe_float(actual_req.get("first_token_sent_time"))
+        if sent is None or sent <= 0:
+            sent = sent_event_by_rid.get(rid)
+        gen_latencies = (hisim_req or {}).get("gen_token_latencies") or []
+        hisim_first = _safe_float(gen_latencies[0]) if gen_latencies else None
+        if client_start is None or actual_created is None:
+            continue
+        matched += 1
+        ingress = max(0.0, actual_created - client_start)
+        ingress_s.append(ingress)
+        if actual_finish is not None and client_e2e is not None:
+            server_finish_to_client_done_s.append(
+                max(0.0, client_start + client_e2e - actual_finish)
+            )
+        if queue_end is not None:
+            queue_admission_s.append(max(0.0, queue_end - actual_created))
+        if ready is not None and ready > 0:
+            ready_seen += 1
+            first_ready_from_server_s.append(max(0.0, ready - actual_created))
+            if queue_end is not None:
+                queue_end_to_first_ready_s.append(max(0.0, ready - queue_end))
+            if hisim_first is not None:
+                first_ready_minus_pred_s.append((ready - actual_created) - hisim_first)
+        if ready is not None and ready > 0 and sent is not None and sent > 0:
+            first_ready_to_sent_s.append(max(0.0, sent - ready))
+        if sent is not None and sent > 0:
+            sent_seen += 1
+            if client_ttft is not None:
+                client_first = client_start + client_ttft
+                first_sent_to_client_seen_s.append(max(0.0, client_first - sent))
+        if client_ttft is not None and hisim_first is not None:
+            first_token_actual_minus_pred_s.append(client_ttft - ingress - hisim_first)
+        if client_ttft is not None:
+            observed = ingress
+            if ready is not None and ready > 0:
+                observed += max(0.0, ready - actual_created)
+            elif queue_end is not None:
+                observed += max(0.0, queue_end - actual_created)
+            if ready is not None and ready > 0 and sent is not None and sent > 0:
+                observed += max(0.0, sent - ready)
+            if sent is not None and sent > 0:
+                client_first = client_start + client_ttft
+                observed += max(0.0, client_first - sent)
+            first_token_boundary_residual_s.append(client_ttft - observed)
+
+    raw_actual_mape = _json_file(out_dir / "raw_actual_stdout_mape.json") or {}
+    actual_hisim_client_mape = _json_file(out_dir / "actual_hisim_client_mape.json") or {}
+    batch_layer = _batch_duration_layer(batch_rows)
+    raw_actual_metrics = raw_actual_mape.get("metrics") or {}
+    actual_hisim_metrics = actual_hisim_client_mape.get("metrics") or {}
+
+    raw_actual_matched_ttft_deltas_ms: list[float] = []
+    for rid, actual_client in actual_client_by_rid.items():
+        raw_client = raw_client_by_rid.get(rid)
+        if not raw_client:
+            continue
+        a = _safe_float(actual_client.get("first_token_latency") or actual_client.get("first_byte_latency"))
+        r = _safe_float(raw_client.get("first_token_latency") or raw_client.get("first_byte_latency"))
+        if a is not None and r is not None:
+            raw_actual_matched_ttft_deltas_ms.append((r - a) * 1000.0)
+
+    attribution = {
+        "schema": "hisim_error_attribution.v1",
+        "prediction": "hisim_aic" if hisim_dir.name.endswith("aic") else "hisim",
+        "actual_dir": str(actual_dir),
+        "raw_dir": None if raw_dir is None else str(raw_dir),
+        "hisim_dir": str(hisim_dir),
+        "compare_dir": str(out_dir),
+        "layers": {
+            "test_operation": {
+                "description": "Real-machine repeatability/noise floor from raw_sglang vs actual client benchmark.",
+                "raw_vs_actual_mean_mape_percent": raw_actual_mape.get("mean_mape_percent"),
+                "metric_mape_percent": {
+                    key: (row or {}).get("mape_percent")
+                    for key, row in raw_actual_metrics.items()
+                    if isinstance(row, dict)
+                },
+                "mean_ttft_delta_raw_minus_actual_ms": mean_or_none(raw_actual_matched_ttft_deltas_ms),
+                "matched_request_count": len(raw_actual_matched_ttft_deltas_ms),
+            },
+            "serving_streaming": {
+                "description": "Client/server boundary, detokenization/streaming, and first-token visibility costs.",
+                "matched_request_count": matched,
+                "first_token_ready_coverage": None if matched == 0 else ready_seen / matched,
+                "first_token_sent_coverage": None if matched == 0 else sent_seen / matched,
+                "mean_client_to_server_ingress_ms": _mean_ms(ingress_s),
+                "mean_server_finish_to_client_done_ms": _mean_ms(server_finish_to_client_done_s),
+                "mean_first_ready_to_sent_ms": _mean_ms(first_ready_to_sent_s),
+                "mean_first_sent_to_client_seen_ms": _mean_ms(first_sent_to_client_seen_s),
+                "mean_first_token_boundary_residual_ms": _mean_ms(first_token_boundary_residual_s),
+                "mean_first_token_actual_minus_predicted_server_ms": _mean_ms(first_token_actual_minus_pred_s),
+            },
+            "scheduling_launch": {
+                "description": "Scheduler admission and host-side batch overhead observed in actual traces.",
+                "mean_timestamp_to_queue_end_ms": _mean_ms(queue_admission_s),
+                "mean_first_ready_from_server_timestamp_ms": _mean_ms(first_ready_from_server_s),
+                "mean_queue_end_to_first_ready_ms": _mean_ms(queue_end_to_first_ready_s),
+                "actual_host_minus_cuda_overhead_ms": batch_layer.get("actual_host_minus_cuda_overhead_ms"),
+                "actual_host_minus_cuda_batch_count": batch_layer.get("actual_host_minus_cuda_batch_count"),
+            },
+            "operator_model": {
+                "description": "Predicted-vs-actual batch duration gap; for AIC this isolates latency/database/operator coverage.",
+                **batch_layer,
+                **_log_warning_counts(hisim_dir / "replay.stderr.log"),
+                "mean_first_ready_minus_predicted_server_ms": _mean_ms(first_ready_minus_pred_s),
+                "actual_vs_prediction_metric_mape_percent": {
+                    key: (row or {}).get("mape_percent")
+                    for key, row in actual_hisim_metrics.items()
+                    if isinstance(row, dict)
+                },
+            },
+        },
+        "visualization_values_ms": {
+            "raw_actual_ttft_delta_abs": None
+            if mean_or_none(raw_actual_matched_ttft_deltas_ms) is None
+            else abs(mean_or_none(raw_actual_matched_ttft_deltas_ms)),
+            "serving_first_token_boundary_residual_abs": None
+            if _mean_ms(first_token_boundary_residual_s) is None
+            else abs(_mean_ms(first_token_boundary_residual_s)),
+            "scheduling_queue_admission": _mean_ms(queue_admission_s),
+            "operator_batch_gap_per_request_abs": None
+            if matched <= 0
+            else abs(batch_layer.get("predicted_minus_actual_batch_time_ms") or 0.0) / matched,
+        },
+    }
+    return attribution
+
+
+def write_error_attribution_report(attribution: dict[str, Any], out_dir: Path) -> None:
+    with (out_dir / "error_attribution.json").open("w", encoding="utf-8") as f:
+        json.dump(attribution, f, ensure_ascii=False, indent=2, sort_keys=True)
+        f.write("\n")
+    layers = attribution.get("layers") or {}
+    with (out_dir / "error_attribution.md").open("w", encoding="utf-8") as f:
+        f.write("# Error Attribution\n\n")
+        f.write(f"- `schema`: `{attribution.get('schema')}`\n")
+        f.write(f"- `prediction`: `{attribution.get('prediction')}`\n")
+        f.write("\n| Layer | Key Signal |\n|---|---|\n")
+        test = layers.get("test_operation") or {}
+        serving = layers.get("serving_streaming") or {}
+        scheduling = layers.get("scheduling_launch") or {}
+        operator = layers.get("operator_model") or {}
+        f.write(
+            "| Test operation | "
+            f"raw-vs-actual mean MAPE `{test.get('raw_vs_actual_mean_mape_percent')}`%, "
+            f"matched TTFT delta `{test.get('mean_ttft_delta_raw_minus_actual_ms')}` ms |\n"
+        )
+        f.write(
+            "| Serving/streaming | "
+            f"first ready coverage `{serving.get('first_token_ready_coverage')}`, "
+            f"first sent coverage `{serving.get('first_token_sent_coverage')}`, "
+            f"first-token residual `{serving.get('mean_first_token_boundary_residual_ms')}` ms |\n"
+        )
+        f.write(
+            "| Scheduling/launch | "
+            f"timestamp->queue_end `{scheduling.get('mean_timestamp_to_queue_end_ms')}` ms, "
+            f"queue_end->ready `{scheduling.get('mean_queue_end_to_first_ready_ms')}` ms, "
+            f"host-cuda overhead `{scheduling.get('actual_host_minus_cuda_overhead_ms')}` ms |\n"
+        )
+        f.write(
+            "| Operator model | "
+            f"predicted/actual batch ratio `{operator.get('predicted_over_actual')}`, "
+            f"first ready-pred `{operator.get('mean_first_ready_minus_predicted_server_ms')}` ms, "
+            f"batch gap `{operator.get('predicted_minus_actual_batch_time_ms')}` ms, "
+            f"basis `{operator.get('batch_duration_reliability')}`, "
+            f"skip interpolation `{operator.get('aic_skipping_interpolation_count')}`, "
+            f"OOM warnings `{operator.get('aic_oom_warning_count')}` |\n"
+        )
+        f.write("\n## Notes\n\n")
+        if serving.get("first_token_ready_coverage") in (None, 0) or serving.get("first_token_sent_coverage") in (None, 0):
+            f.write(
+                "- `first_token_ready_time` / `first_token_sent_time` are missing or not yet recollected for this run; "
+                "first-token boundary cost is reported as residual until the point is recollected with the new server trace fields.\n"
+            )
+        if operator.get("batch_duration_reliability") == "host_timing_only":
+            f.write(
+                "- Actual batch timing is host-only for this run; use the operator-model layer as a coarse signal, "
+                "and prefer CUDA-timed/profiled points for operator conclusions.\n"
+            )
+
+    values = attribution.get("visualization_values_ms") or {}
+    labels = []
+    heights = []
+    for key, label in (
+        ("raw_actual_ttft_delta_abs", "Test jitter"),
+        ("serving_first_token_boundary_residual_abs", "Serving residual"),
+        ("scheduling_queue_admission", "Scheduling"),
+        ("operator_batch_gap_per_request_abs", "Operator"),
+    ):
+        value = values.get(key)
+        if isinstance(value, (int, float)) and math.isfinite(value):
+            labels.append(label)
+            heights.append(float(value))
+    if not labels:
+        return
+    try:
+        import matplotlib.pyplot as plt
+
+        fig, ax = plt.subplots(figsize=(7, 3.5))
+        colors = ["#8c564b", "#ff7f0e", "#1f77b4", "#2ca02c"]
+        ax.bar(labels, heights, color=colors[: len(labels)])
+        ax.set_ylabel("ms")
+        ax.set_title("Layered Error Signals")
+        ax.grid(axis="y", alpha=0.25)
+        for idx, value in enumerate(heights):
+            ax.text(idx, value, f"{value:.1f}", ha="center", va="bottom", fontsize=9)
+        fig.tight_layout()
+        fig.savefig(out_dir / "error_attribution.png", dpi=150)
+        plt.close(fig)
+    except Exception:
+        return
+
+
 def write_stdout_trace_summary_compare(
     out_dir: Path,
     *,
@@ -2728,12 +3127,19 @@ def load_actual_client_metrics(actual_dir: Path) -> dict[str, dict[str, Any]]:
     rows = load_json_payload_rows(actual_dir / "client_metrics.jsonl")
     out: dict[str, dict[str, Any]] = {}
     for row in rows:
-        meta = row.get("meta_info") or {}
-        if not isinstance(meta, dict):
-            continue
-        rid = str(meta.get("id", ""))
-        if rid:
-            out[rid] = meta
+        candidate_rows = [row]
+        per_request_metrics = row.get("per_request_metrics")
+        if isinstance(per_request_metrics, list):
+            candidate_rows.extend(
+                item for item in per_request_metrics if isinstance(item, dict)
+            )
+        for candidate in candidate_rows:
+            meta = candidate.get("meta_info") or {}
+            if not isinstance(meta, dict):
+                continue
+            rid = str(meta.get("id", ""))
+            if rid:
+                out[rid] = meta
     return out
 
 
@@ -4579,6 +4985,14 @@ def main() -> None:
         raw_dir=raw_dir,
         hisim_dir=hisim_dir,
     )
+    error_attribution = build_error_attribution(
+        actual_dir=actual_dir,
+        raw_dir=raw_dir,
+        hisim_dir=hisim_dir,
+        out_dir=out_dir,
+        batch_rows=rows,
+    )
+    write_error_attribution_report(error_attribution, out_dir)
     print(
         json.dumps(
             {
@@ -4595,6 +5009,7 @@ def main() -> None:
                     }
                     for name, section in stdout_trace_summary.items()
                 },
+                "error_attribution": str(out_dir / "error_attribution.json"),
             },
             indent=2,
         )

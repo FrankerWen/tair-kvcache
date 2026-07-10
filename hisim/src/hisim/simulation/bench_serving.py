@@ -28,7 +28,7 @@ import uuid
 import warnings
 from argparse import ArgumentParser
 from copy import deepcopy
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
 from functools import lru_cache
 from json import JSONDecodeError
@@ -80,7 +80,7 @@ def _create_bench_client_session():
 
 @dataclass
 class RequestFuncInput:
-    prompt: str
+    prompt: Union[str, List[int]]
     api_url: str
     prompt_len: int
     output_len: int
@@ -90,10 +90,12 @@ class RequestFuncInput:
     extra_request_body: Dict[str, Any]
     timestamp: Optional[float] = None
     simulation: Optional[dict] = None
+    rid: Optional[str] = None
 
 
 @dataclass
 class RequestFuncOutput:
+    rid: Optional[str] = None
     generated_text: str = ""
     success: bool = False
     latency: float = 0.0
@@ -104,10 +106,12 @@ class RequestFuncOutput:
     error: str = ""
     output_len: int = 0
     start_time: float = 0.0
+    start_time_unix: float = 0.0
 
     @staticmethod
     def init_new(request_func_input: RequestFuncInput):
         output = RequestFuncOutput()
+        output.rid = request_func_input.rid
         output.prompt_len = request_func_input.prompt_len
         return output
 
@@ -242,7 +246,9 @@ async def async_request_openai_completions(
         generated_text = ""
         output_len = request_func_input.output_len
         ttft = 0.0
+        st_unix = time.time()
         st = time.perf_counter()
+        output.start_time_unix = st_unix
         output.start_time = st
         most_recent_timestamp = st
         try:
@@ -379,7 +385,9 @@ async def async_request_openai_chat_completions(
         generated_text = ""
         output_len = request_func_input.output_len
         ttft = 0.0
+        st_unix = time.time()
         st = time.perf_counter()
+        output.start_time_unix = st_unix
         output.start_time = st
         most_recent_timestamp = st
         try:
@@ -557,20 +565,26 @@ async def async_request_sglang_generate(
     prompt = request_func_input.prompt
 
     async with _create_bench_client_session() as session:
+        sampling_params = {
+            "temperature": 0.0,
+            "max_new_tokens": request_func_input.output_len,
+            "ignore_eos": not args.disable_ignore_eos,
+        }
+        if args.bench_mode == "simulation":
+            sampling_params["custom_params"] = {
+                "simulation": request_func_input.simulation
+            }
         payload = {
             ("text" if isinstance(prompt, str) else "input_ids"): prompt,
-            "sampling_params": {
-                "temperature": 0.0,
-                "max_new_tokens": request_func_input.output_len,
-                "ignore_eos": not args.disable_ignore_eos,
-                "custom_params": {"simulation": request_func_input.simulation},
-            },
+            "sampling_params": sampling_params,
             "stream": not args.disable_stream,
             "lora_path": request_func_input.lora_name,
             "return_logprob": args.return_logprob,
             "logprob_start_len": -1,
             **request_func_input.extra_request_body,
         }
+        if request_func_input.rid:
+            payload["rid"] = request_func_input.rid
 
         # Add image data if available (list of image urls/base64)
         if request_func_input.image_data:
@@ -583,7 +597,9 @@ async def async_request_sglang_generate(
         generated_text = ""
         output_len = request_func_input.output_len
         ttft = 0.0
+        st_unix = time.time()
         st = time.perf_counter()
+        output.start_time_unix = st_unix
         output.start_time = st
         most_recent_timestamp = st
         last_output_len = 0
@@ -993,13 +1009,14 @@ def is_file_valid_json(path):
 
 @dataclass
 class DatasetRow:
-    prompt: str
+    prompt: Union[str, List[int]]
     prompt_len: int
     output_len: int
     text_prompt_len: Optional[int] = None
     vision_prompt_len: Optional[int] = None
     image_data: Optional[List[str]] = None
     timestamp: Optional[float] = None
+    rid: Optional[str] = None
     simulation: Optional[dict] = field(default_factory=dict)
 
     def __post_init__(self):
@@ -1742,10 +1759,11 @@ def sample_hisim_collection_requests(
         item = raw_input_requests[idx]
         input_requests.append(
             DatasetRow(
-                prompt=tokenizer.decode(item["input_ids"]),
+                prompt=item["input_ids"],
                 prompt_len=item["input_length"],
                 output_len=item["output_length"],
                 timestamp=item[timestamp_field_name],
+                rid=item.get("rid"),
             )
         )
         min_timestamp = min(min_timestamp, item[timestamp_field_name])
@@ -2084,26 +2102,29 @@ async def benchmark(
     else:
         lora_name = None
 
-    # Create the test input once
-    test_input = RequestFuncInput(
-        model=model_id,
-        prompt=test_request.prompt,
-        api_url=api_url,
-        prompt_len=test_request.prompt_len,
-        output_len=min(test_request.output_len, 32),
-        lora_name=lora_name,
-        image_data=test_request.image_data,
-        extra_request_body=extra_request_body,
-    )
-
     if args.bench_mode == "simulation":
         warmup_requests = 0
 
     # Run warmup requests
     warmup_tasks = []
-    for _ in range(warmup_requests):
+    for warmup_idx in range(warmup_requests):
+        warmup_request = replace(
+            test_request,
+            rid=f"{args.warmup_rid_prefix}_{warmup_idx}",
+        )
+        warmup_input = RequestFuncInput(
+            model=model_id,
+            prompt=warmup_request.prompt,
+            api_url=api_url,
+            prompt_len=warmup_request.prompt_len,
+            output_len=min(warmup_request.output_len, 32),
+            lora_name=lora_name,
+            image_data=warmup_request.image_data,
+            extra_request_body=extra_request_body,
+            rid=warmup_request.rid,
+        )
         warmup_tasks.append(
-            asyncio.create_task(request_func(request_func_input=test_input))
+            asyncio.create_task(request_func(request_func_input=warmup_input))
         )
 
     warmup_outputs = await asyncio.gather(*warmup_tasks)
@@ -2204,6 +2225,8 @@ async def benchmark(
         else:
             lora_name = None
 
+        request_rid = request.rid or f"{args.request_id_prefix}_{len(tasks)}"
+        request.rid = request_rid
         request_func_input = RequestFuncInput(
             model=model_id,
             prompt=request.prompt,
@@ -2215,6 +2238,7 @@ async def benchmark(
             extra_request_body=extra_request_body,
             timestamp=request.timestamp,
             simulation=request.simulation,
+            rid=request_rid,
         )
 
         tasks.append(
@@ -2454,13 +2478,61 @@ async def benchmark(
                 f"{args.backend}_{now}_{args.num_prompts}_{args.dataset_name}.jsonl"
             )
 
+    per_request_metrics = []
+    for request, output in zip(input_requests, outputs):
+        output_len = int(output.output_len or 0)
+        tpot_s = None
+        if output_len > 1:
+            tpot_s = max(0.0, output.latency - output.ttft) / (output_len - 1)
+        request_start_ts = output.start_time_unix or None
+        per_request_metrics.append(
+            {
+                "meta_info": {
+                    "id": output.rid or request.rid,
+                    "e2e_latency": output.latency if output.success else None,
+                    "request_start_ts": request_start_ts,
+                    "first_token_latency": output.ttft if output.success else None,
+                    "first_token_ts": (
+                        None
+                        if not output.success or request_start_ts is None
+                        else request_start_ts + output.ttft
+                    ),
+                    "last_token_ts": (
+                        None
+                        if not output.success or request_start_ts is None
+                        else request_start_ts + output.latency
+                    ),
+                    "tpot_s": tpot_s,
+                    "response_sent_to_client_ts": (
+                        None
+                        if not output.success or request_start_ts is None
+                        else request_start_ts + output.latency
+                    ),
+                    "source": "bench_serving",
+                    "stream": not args.disable_stream,
+                    "completion_tokens": output_len,
+                    "output_count": output_len,
+                    "prompt_tokens": output.prompt_len,
+                    "requested_output_len": request.output_len,
+                    "warmup_request_count": args.warmup_requests,
+                    "flush_cache_after_warmup": bool(args.flush_cache),
+                    "success": output.success,
+                    "error": output.error,
+                }
+            }
+        )
+
     result_details = {
+        "rids": [request.rid for request in input_requests],
         "input_lens": [output.prompt_len for output in outputs],
         "output_lens": output_lens,
+        "e2e_latencies": [output.latency for output in outputs],
+        "start_time_unix": [output.start_time_unix for output in outputs],
         "ttfts": [output.ttft for output in outputs],
         "itls": [output.itl for output in outputs],
         "generated_texts": [output.generated_text for output in outputs],
         "errors": [output.error for output in outputs],
+        "per_request_metrics": per_request_metrics,
     }
 
     # Append results to a JSONL file
@@ -2500,6 +2572,12 @@ def run_benchmark(args_: argparse.Namespace):
     # Set default value for warmup_requests if not present
     if not hasattr(args, "warmup_requests"):
         args.warmup_requests = 1
+
+    if not hasattr(args, "request_id_prefix"):
+        args.request_id_prefix = "bench_serving"
+
+    if not hasattr(args, "warmup_rid_prefix"):
+        args.warmup_rid_prefix = "bench_serving_warmup"
 
     if not hasattr(args, "output_details"):
         args.output_details = False
@@ -3014,6 +3092,16 @@ if __name__ == "__main__":
         type=int,
         default=1,
         help="Number of warmup requests to run before the benchmark",
+    )
+    parser.add_argument(
+        "--request-id-prefix",
+        default="bench_serving",
+        help="Prefix for generated request ids when the dataset does not provide rid.",
+    )
+    parser.add_argument(
+        "--warmup-rid-prefix",
+        default="bench_serving_warmup",
+        help="Prefix for warmup request ids so trace collectors can ignore them.",
     )
     parser.add_argument(
         "--tokenize-prompt",

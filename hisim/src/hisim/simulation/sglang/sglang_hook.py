@@ -749,6 +749,11 @@ class C_SchedulerHook(BaseHook):
             self.no_hit_count = 0
 
             try:
+                from hisim.simulation.sglang.trace_replay_env import (
+                    install_trace_replay_predictor_from_env,
+                )
+
+                install_trace_replay_predictor_from_env()
                 model = ConfigManager.get_model_info(
                     self.model_config.hf_config.__dict__
                 )
