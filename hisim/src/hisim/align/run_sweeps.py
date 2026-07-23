@@ -95,6 +95,13 @@ ENV_DEFAULTS = {
     "BENCH_SEED": "1"
 }
 
+
+def expected_aic_workload_distribution(env: dict | None = None) -> str:
+    """Return the AIC distribution contract used to validate replay artifacts."""
+    source = os.environ if env is None else env
+    return str(source.get("AIC_WORKLOAD_DISTRIBUTION", ENV_DEFAULTS["AIC_WORKLOAD_DISTRIBUTION"]))
+
+
 SCENARIOS = {
     "a": {"input_len": 32768, "output_len": 128, "prefix_len": 0, "name": "Long Input, Short Output (No Prefix)"},
     "b": {"input_len": 32768, "output_len": 128, "prefix_len": 29491, "name": "Long Input, Short Output (90% Prefix)"},
@@ -858,6 +865,7 @@ def check_scenario_method_results(
         )
     )
     expected_aic_deepgemm_disabled = expected_deepgemm == "0"
+    expected_aic_distribution = expected_aic_workload_distribution()
     check = {
         "schema": "hisim_sweep_scenario_method_check.v1",
         "scenario": scenario_key,
@@ -932,9 +940,10 @@ def check_scenario_method_results(
                 point_issues.append(
                     f"AIC backend_version={aic_config.get('backend_version')!r}, expected '0.5.9'"
                 )
-            if aic_config.get("workload_distribution") != "balanced":
+            if aic_config.get("workload_distribution") != expected_aic_distribution:
                 point_issues.append(
-                    f"AIC workload_distribution={aic_config.get('workload_distribution')!r}, expected 'balanced'"
+                    "AIC workload_distribution="
+                    f"{aic_config.get('workload_distribution')!r}, expected {expected_aic_distribution!r}"
                 )
             if aic_config.get("deepgemm_disabled") is not expected_aic_deepgemm_disabled:
                 point_issues.append(
