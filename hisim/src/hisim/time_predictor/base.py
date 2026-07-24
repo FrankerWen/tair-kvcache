@@ -13,6 +13,8 @@ logger = get_logger("hisim")
 class FakeRequest:
     input_length: int = 0
     past_kv_length: int = 0
+    shared_prefix_length: int = 0
+    shared_prefix_id: str | None = None
 
 
 @dataclass
@@ -37,6 +39,32 @@ class ScheduleBatch:
     def request_info(self) -> list[list[int, int]]:
         # The request information organized in the format `(input_len, past_kv_len)`
         return [[req.input_length, req.past_kv_length] for req in self.reqs]
+
+    def unique_kv_cache_tokens(self, *, per_request_extra: int = 0) -> int:
+        """Return resident KV tokens after deduplicating known shared prefixes.
+
+        Requests without an explicit prefix identity remain fully independent.
+        This keeps the historical conservative estimate for ordinary workloads
+        while allowing radix-cache-aware simulations to count each shared prefix
+        group once.
+        """
+        if per_request_extra < 0:
+            raise ValueError("per_request_extra must be non-negative")
+
+        unique_tokens = 0
+        shared_by_group: dict[str, int] = {}
+        for req in self.reqs:
+            sequence_tokens = max(int(req.past_kv_length), 0) + per_request_extra
+            shared_tokens = min(max(int(req.shared_prefix_length), 0), sequence_tokens)
+            if shared_tokens > 0 and req.shared_prefix_id:
+                unique_tokens += sequence_tokens - shared_tokens
+                group_id = str(req.shared_prefix_id)
+                shared_by_group[group_id] = max(
+                    shared_by_group.get(group_id, 0), shared_tokens
+                )
+            else:
+                unique_tokens += sequence_tokens
+        return unique_tokens + sum(shared_by_group.values())
 
     @property
     def num_context_tokens(self) -> int:

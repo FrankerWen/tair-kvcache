@@ -70,9 +70,17 @@ def calc_metrics(requests: list[RequestStats]) -> dict:
         ttfts.append(req.gen_token_latencies[0])
         queue_durs.append(req.queue_end - req.queue_start)
         if len(req.gen_token_latencies) > 1:
-            # output length > 1
-            tpots.append(np.mean(req.gen_token_latencies[1:]))
-        itls.extend(req.gen_token_latencies[1:])
+            # SGLang/community TPOT is the first-to-last token window divided
+            # by the number of inter-token intervals (output_tokens - 1).
+            # HiSim may retain one scheduler/response-completion interval in
+            # gen_token_latencies, so do not use the list length as the
+            # denominator here.
+            output_intervals = max(int(req.output_length) - 1, 1)
+            tpot = sum(req.gen_token_latencies[1:]) / output_intervals
+            tpots.append(tpot)
+            # Keep HiSim's aggregate ITL consistent with the per-request
+            # TPOT used by the actual/RPS clients.
+            itls.append(tpot)
         e2e_latencies.append(sum(req.gen_token_latencies))
         total_dur_s = max(total_dur_s, req.last_event_time)
         total_input += req.input_length

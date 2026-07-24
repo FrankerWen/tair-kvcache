@@ -143,7 +143,9 @@ def _append_engine_init_debug(phase: str, server_args: ServerArgs, **extra) -> N
 
 
 class _EnvTraceReplayTimePredictor:
-    def __init__(self, batches: list[dict], fallback_s: float, host_overhead_s: float = 0.0) -> None:
+    def __init__(
+        self, batches: list[dict], fallback_s: float, host_overhead_s: float = 0.0
+    ) -> None:
         self.batches = batches
         self.fallback_s = fallback_s
         self.host_overhead_s = host_overhead_s
@@ -151,7 +153,11 @@ class _EnvTraceReplayTimePredictor:
 
     def predict_infer_time(self, batch) -> float:
         request_info = batch.request_info() if hasattr(batch, "request_info") else []
-        mode = "DECODE" if (hasattr(batch, "is_decode") and batch.is_decode()) else "EXTEND"
+        mode = (
+            "DECODE"
+            if (hasattr(batch, "is_decode") and batch.is_decode())
+            else "EXTEND"
+        )
         batch_size = len(request_info)
 
         def get_row_duration(row: dict) -> tuple[float, str]:
@@ -160,7 +166,9 @@ class _EnvTraceReplayTimePredictor:
                     row.get("replay_duration_source") or "replay_duration_s"
                 )
             if row.get("duration_cuda_s") is not None:
-                return float(row.get("duration_cuda_s") or self.fallback_s), "cuda_event"
+                return float(
+                    row.get("duration_cuda_s") or self.fallback_s
+                ), "cuda_event"
             if row.get("duration_cuda_ms") is not None:
                 return float(row.get("duration_cuda_ms") or 0.0) / 1000.0, "cuda_event"
             if row.get("duration_s") is not None:
@@ -193,12 +201,34 @@ class _EnvTraceReplayTimePredictor:
             if candidates:
                 if mode == "EXTEND":
                     query_tokens = sum(item[0] for item in request_info)
-                    min_dist = min(abs(sum(x[0] for x in (r.get("request_info") or [])) - query_tokens) for r in candidates)
-                    best_candidates = [r for r in candidates if abs(sum(x[0] for x in (r.get("request_info") or [])) - query_tokens) == min_dist]
+                    min_dist = min(
+                        abs(
+                            sum(x[0] for x in (r.get("request_info") or []))
+                            - query_tokens
+                        )
+                        for r in candidates
+                    )
+                    best_candidates = [
+                        r
+                        for r in candidates
+                        if abs(
+                            sum(x[0] for x in (r.get("request_info") or []))
+                            - query_tokens
+                        )
+                        == min_dist
+                    ]
                 else:
-                    min_dist = min(abs(len(r.get("request_info") or []) - batch_size) for r in candidates)
-                    best_candidates = [r for r in candidates if abs(len(r.get("request_info") or []) - batch_size) == min_dist]
-                
+                    min_dist = min(
+                        abs(len(r.get("request_info") or []) - batch_size)
+                        for r in candidates
+                    )
+                    best_candidates = [
+                        r
+                        for r in candidates
+                        if abs(len(r.get("request_info") or []) - batch_size)
+                        == min_dist
+                    ]
+
                 durations_with_rows = []
                 for r in best_candidates:
                     dur_s, dur_src = get_row_duration(r)
@@ -272,7 +302,9 @@ def _install_trace_replay_predictor_from_env() -> None:
         )
         raise
 
-    predictor = _EnvTraceReplayTimePredictor(batches=batches, fallback_s=fallback_s, host_overhead_s=host_overhead_s)
+    predictor = _EnvTraceReplayTimePredictor(
+        batches=batches, fallback_s=fallback_s, host_overhead_s=host_overhead_s
+    )
     from hisim.simulation.manager.config import ConfigManager
 
     ConfigManager.get_inference_time_predictor = classmethod(
@@ -302,7 +334,9 @@ def _install_compare_allocator_trace_from_env() -> None:
         patch_hisim_mock_allocators()
         _write_compare_event("hisim_allocator_trace_child_patched")
     except Exception as exc:
-        _write_compare_event("hisim_allocator_trace_child_patch_failed", error=repr(exc))
+        _write_compare_event(
+            "hisim_allocator_trace_child_patch_failed", error=repr(exc)
+        )
 
 
 def _normalize_minimal_replay_args(server_args: ServerArgs) -> None:
@@ -331,6 +365,27 @@ def _normalize_minimal_replay_args(server_args: ServerArgs) -> None:
             server_args.tp_size,
         )
         server_args.tp_size = 1
+
+    # The replay Engine is only a single-rank scheduler shell.  The requested
+    # TP/EP/DP topology remains in HISIM_CONFIG_PATH for the time predictor;
+    # keeping multi-rank values on this minimal Engine would create an invalid
+    # SGLang topology after TP is reduced above.
+    for field in ("ep_size", "dp_size"):
+        value = int(getattr(server_args, field, 1) or 1)
+        if value != 1:
+            logger.warning(
+                "Minimal replay mode reduces %s from %s to 1; predictor topology is unchanged.",
+                field,
+                value,
+            )
+            setattr(server_args, field, 1)
+    if getattr(server_args, "moe_a2a_backend", "none") != "none":
+        logger.warning(
+            "Minimal replay mode disables moe_a2a_backend=%s on the scheduler shell; "
+            "predictor topology is unchanged.",
+            server_args.moe_a2a_backend,
+        )
+        server_args.moe_a2a_backend = "none"
 
     if not _minimal_capacity_clamp_enabled():
         logger.info(
@@ -426,6 +481,9 @@ class SGLangBenchmarkRunner(BaseBenchmarkRunner):
                 "total_request": len(dataset),  # include the warmup requests.
                 "created_time": created_time,
             }
+            for key in ("shared_prefix_length", "shared_prefix_id"):
+                if req.custom_params.get(key) is not None:
+                    simulation_params[key] = req.custom_params[key]
             if req.custom_params.get("cpu_visible_time") is not None:
                 simulation_params["cpu_visible_time"] = req.custom_params.get(
                     "cpu_visible_time"

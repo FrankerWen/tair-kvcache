@@ -54,6 +54,71 @@ def _replay_overlap_configured() -> bool:
     return os.getenv("HISIM_SGLANG_REPLAY_ENABLE_OVERLAP") is not None
 
 
+def _request_shared_prefix_metadata(req) -> tuple[int, str | None]:
+    custom_params = getattr(
+        getattr(req, "sampling_params", None), "custom_params", None
+    )
+    simulation = (
+        custom_params.get("simulation", {}) if isinstance(custom_params, dict) else {}
+    )
+    try:
+        length = max(int(simulation.get("shared_prefix_length", 0) or 0), 0)
+    except (TypeError, ValueError):
+        length = 0
+    prefix_id = simulation.get("shared_prefix_id")
+    return length, str(prefix_id) if prefix_id else None
+
+
+def _is_primary_scheduler_rank(scheduler) -> bool:
+    return (
+        int(getattr(scheduler, "tp_rank", 0) or 0) == 0
+        and int(getattr(scheduler, "pp_rank", 0) or 0) == 0
+        and int(getattr(scheduler, "dp_rank", 0) or 0) == 0
+    )
+
+
+def _atomic_write_text(path: str, payload: str) -> None:
+    temporary_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(temporary_path, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(temporary_path, path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.unlink(temporary_path)
+
+
+def _publish_profile_outputs(
+    scheduler,
+    output_dir: str,
+    metrics: dict,
+    iteration_stats: list,
+    request_stats: list[RequestStats],
+    aic_op_breakdown_stats: list,
+) -> bool:
+    if not _is_primary_scheduler_rank(scheduler):
+        return False
+
+    output_payloads = {
+        "metrics.json": json.dumps(metrics, cls=CustomJsonEncoder) + "\n",
+        "iteration.jsonl": "".join(
+            json.dumps(item) + "\n" for item in iteration_stats
+        ),
+        "request.jsonl": "".join(
+            json.dumps(asdict(item)) + "\n" for item in request_stats
+        ),
+    }
+    if aic_op_breakdown_stats:
+        output_payloads["aic_op_breakdown.jsonl"] = "".join(
+            json.dumps(item, cls=CustomJsonEncoder) + "\n"
+            for item in aic_op_breakdown_stats
+        )
+
+    for name, payload in output_payloads.items():
+        _atomic_write_text(os.path.join(output_dir, name), payload)
+    return True
+
+
 def _load_overlap_scheduler_clock_points() -> list[float]:
     path = os.getenv("HISIM_OVERLAP_SCHEDULER_CLOCK_PATH")
     if not path:
@@ -63,9 +128,7 @@ def _load_overlap_scheduler_clock_points() -> list[float]:
             payload = json.load(f)
         raw_points = payload.get("points") if isinstance(payload, dict) else payload
         if not isinstance(raw_points, list):
-            logger.warning(
-                f"Invalid overlap scheduler clock file format: {path}"
-            )
+            logger.warning(f"Invalid overlap scheduler clock file format: {path}")
             return []
         indexed_points = []
         for index, item in enumerate(raw_points):
@@ -637,7 +700,6 @@ class C_SchedulerHook(BaseHook):
 
     SCHEDULE_REQ_STATS = []
 
-
     @classmethod
     def reset_cpu_clock(cls):
         cls.CPU_CLOCK_ENABLED = False
@@ -673,9 +735,7 @@ class C_SchedulerHook(BaseHook):
     @classmethod
     def request_enqueue_time(cls, sim_params: dict) -> float:
         if cls.OVERLAP_SCHEDULE and cls.CPU_CLOCK_ENABLED:
-            return float(
-                sim_params.get("cpu_visible_time", sim_params["created_time"])
-            )
+            return float(sim_params.get("cpu_visible_time", sim_params["created_time"]))
         enqueue_time = sim_params.get("queue_start")
         if enqueue_time is None:
             enqueue_time = sim_params["created_time"]
@@ -703,7 +763,6 @@ class C_SchedulerHook(BaseHook):
         if cls.OVERLAP_SCHEDULE and cls.CPU_CLOCK_ENABLED:
             return cls.CPU_CLOCK
         return StateManager.get_global_clock()
-
 
     @classmethod
     def hook(cls, target):
@@ -856,15 +915,23 @@ class C_SchedulerHook(BaseHook):
                             gen_requests.append(req)
                         else:
                             extra_requests.append(req)
-                    
+
                     for req in gen_requests:
-                        if req.sampling_params.custom_params and "simulation" in req.sampling_params.custom_params:
+                        if (
+                            req.sampling_params.custom_params
+                            and "simulation" in req.sampling_params.custom_params
+                        ):
                             sim_params = req.sampling_params.custom_params["simulation"]
-                            enqueue_time = C_SchedulerHook.request_enqueue_time(sim_params)
-                            heapq.heappush(C_SchedulerHook.FUTURE_QUEUE, (enqueue_time, time.time_ns(), req))
+                            enqueue_time = C_SchedulerHook.request_enqueue_time(
+                                sim_params
+                            )
+                            heapq.heappush(
+                                C_SchedulerHook.FUTURE_QUEUE,
+                                (enqueue_time, time.time_ns(), req),
+                            )
                         else:
                             recv_reqs.append(req)
-                            
+
                     recv_reqs.extend(extra_requests)
 
                 # Process the arrived requests only after all requests have been added to the future queue
@@ -905,12 +972,9 @@ class C_SchedulerHook(BaseHook):
                         req_stats.last_event_time = req_stats.created_time
                         # Align with the real queue start timestamp if queue_start is not None. For debugging only.
                         queue_start = simulation_args.get("queue_start")
-                        if (
-                            queue_start is not None
-                            and not (
-                                C_SchedulerHook.OVERLAP_SCHEDULE
-                                and C_SchedulerHook.CPU_CLOCK_ENABLED
-                            )
+                        if queue_start is not None and not (
+                            C_SchedulerHook.OVERLAP_SCHEDULE
+                            and C_SchedulerHook.CPU_CLOCK_ENABLED
                         ):
                             StateManager.set_global_clock(queue_start)
                         req_stats.queue_start = C_SchedulerHook.current_queue_clock()
@@ -933,24 +997,32 @@ class C_SchedulerHook(BaseHook):
                     if prefetched > 0 and req.cached_tokens < prefetched:
                         if not getattr(req, "debug_gap_printed", False):
                             self.prefetched_exceeded_hit_count += 1
-                            print(f"[Gap Detected] Req: {req.rid} | Disk fetched: {prefetched} | Finally GPU Reused: {req.cached_tokens} | Host hit was: {req.host_hit_length} | prefetched exceeded hit count: {self.prefetched_exceeded_hit_count}")
+                            print(
+                                f"[Gap Detected] Req: {req.rid} | Disk fetched: {prefetched} | Finally GPU Reused: {req.cached_tokens} | Host hit was: {req.host_hit_length} | prefetched exceeded hit count: {self.prefetched_exceeded_hit_count}"
+                            )
                             req.debug_gap_printed = True
                     elif req.cached_tokens > 0:
                         if prefetched == 0:
                             if not getattr(req, "debug_gap_printed", False):
                                 self.hit_but_not_prefetched_count += 1
-                                print(f"[Gap Detected] Req: {req.rid} | Disk fetched: {prefetched} | Finally GPU Reused: {req.cached_tokens} | Host hit was: {req.host_hit_length} | hit but not prefetched count: {self.hit_but_not_prefetched_count}")
+                                print(
+                                    f"[Gap Detected] Req: {req.rid} | Disk fetched: {prefetched} | Finally GPU Reused: {req.cached_tokens} | Host hit was: {req.host_hit_length} | hit but not prefetched count: {self.hit_but_not_prefetched_count}"
+                                )
                                 req.debug_gap_printed = True
                         else:
                             if not getattr(req, "debug_gap_printed", False):
                                 self.hit_exceeded_prefetched_count += 1
-                                print(f"[Gap Detected] Req: {req.rid} | Disk fetched: {prefetched} | Finally GPU Reused: {req.cached_tokens} | Host hit was: {req.host_hit_length} | hit exceeded prefetched count: {self.hit_exceeded_prefetched_count}")
-                                req.debug_gap_printed = True    
+                                print(
+                                    f"[Gap Detected] Req: {req.rid} | Disk fetched: {prefetched} | Finally GPU Reused: {req.cached_tokens} | Host hit was: {req.host_hit_length} | hit exceeded prefetched count: {self.hit_exceeded_prefetched_count}"
+                                )
+                                req.debug_gap_printed = True
                     elif req.cached_tokens == 0:
                         if not getattr(req, "debug_gap_printed", False):
                             self.no_hit_count += 1
-                            print(f"[Gap Detected] Req: {req.rid} | Disk fetched: {prefetched} | Finally GPU Reused: {req.cached_tokens} | Host hit was: {req.host_hit_length} | no hit count: {self.no_hit_count}")
-                            req.debug_gap_printed = True    
+                            print(
+                                f"[Gap Detected] Req: {req.rid} | Disk fetched: {prefetched} | Finally GPU Reused: {req.cached_tokens} | Host hit was: {req.host_hit_length} | no hit count: {self.no_hit_count}"
+                            )
+                            req.debug_gap_printed = True
                     # ===== 结束调试代码 =====
                     if req_stats.queue_end == -1:
                         if C_SchedulerHook.SIM_MODE == MockSimulationMode.BLOCKING:
@@ -1005,21 +1077,31 @@ class C_SchedulerHook(BaseHook):
                 if batch.forward_mode.is_extend():
                     mode = "EXTEND"
                     for req in batch.reqs:
+                        shared_prefix_length, shared_prefix_id = (
+                            _request_shared_prefix_metadata(req)
+                        )
                         hisim_batch.reqs.append(
                             FakeRequest(
                                 input_length=req.extend_input_len,
                                 past_kv_length=len(req.prefix_indices)
                                 + len(req.output_ids),
+                                shared_prefix_length=shared_prefix_length,
+                                shared_prefix_id=shared_prefix_id,
                             )
                         )
                 elif batch.forward_mode.is_decode():
                     mode = "DECODE"
                     for req in batch.reqs:
+                        shared_prefix_length, shared_prefix_id = (
+                            _request_shared_prefix_metadata(req)
+                        )
                         hisim_batch.reqs.append(
                             FakeRequest(
                                 input_length=1,
                                 past_kv_length=len(req.prefix_indices)
                                 + len(req.output_ids),
+                                shared_prefix_length=shared_prefix_length,
+                                shared_prefix_id=shared_prefix_id,
                             )
                         )
 
@@ -1045,9 +1127,7 @@ class C_SchedulerHook(BaseHook):
                             "ep": int(getattr(self, "moe_ep_rank", 0) or 0),
                         },
                         "mode": mode,
-                        "rid_list": [
-                            getattr(req, "rid", "") for req in batch.reqs
-                        ],
+                        "rid_list": [getattr(req, "rid", "") for req in batch.reqs],
                         "request_info": hisim_batch.request_info(),
                         "scheduler_cpu_clock": C_SchedulerHook.CPU_CLOCK,
                         "scheduler_cpu_clock_index": C_SchedulerHook.CPU_CLOCK_INDEX,
@@ -1089,8 +1169,8 @@ class C_SchedulerHook(BaseHook):
                             C_SchedulerHook.CPU_CLOCK_HORIZON,
                             StateManager.get_global_clock(),
                         )
-                        C_SchedulerHook.CPU_CLOCK_HORIZON = (
-                            gpu_horizon_base + max(forward_latency, 0.0)
+                        C_SchedulerHook.CPU_CLOCK_HORIZON = gpu_horizon_base + max(
+                            forward_latency, 0.0
                         )
 
                 C_SchedulerHook.HISIM_BATCH = hisim_batch
@@ -1188,7 +1268,8 @@ class C_SchedulerHook(BaseHook):
 
                 batch_request_info = (
                     getattr(result, "hisim_batch_request_info")
-                    if result is not None and hasattr(result, "hisim_batch_request_info")
+                    if result is not None
+                    and hasattr(result, "hisim_batch_request_info")
                     else (
                         C_SchedulerHook.HISIM_BATCH.request_info()
                         if C_SchedulerHook.HISIM_BATCH is not None
@@ -1230,9 +1311,17 @@ class C_SchedulerHook(BaseHook):
 
                 original_send_output_tok = getattr(self, "send_to_tokenizer", None)
                 original_send_output_detok = getattr(self, "send_to_detokenizer", None)
-                
-                orig_send_tok = original_send_output_tok.send_output if original_send_output_tok else None
-                orig_send_detok = original_send_output_detok.send_output if original_send_output_detok else None
+
+                orig_send_tok = (
+                    original_send_output_tok.send_output
+                    if original_send_output_tok
+                    else None
+                )
+                orig_send_detok = (
+                    original_send_output_detok.send_output
+                    if original_send_output_detok
+                    else None
+                )
 
                 def wrapped_send_output_tok(output, *send_args, **send_kwargs):
                     if hasattr(output, "rids"):
@@ -1252,7 +1341,9 @@ class C_SchedulerHook(BaseHook):
                     if original_send_output_tok:
                         original_send_output_tok.send_output = wrapped_send_output_tok
                     if original_send_output_detok:
-                        original_send_output_detok.send_output = wrapped_send_output_detok
+                        original_send_output_detok.send_output = (
+                            wrapped_send_output_detok
+                        )
                     ret = original_process_batch_result(self, *args, **kwargs)
                 finally:
                     if original_send_output_tok:
@@ -1297,26 +1388,15 @@ class C_SchedulerHook(BaseHook):
                 metrics["time_cost"] = time.time() - C_SchedulerHook.LAST_FLUSH_TS
 
                 try:
-                    with open(f"{output_dir}/metrics.json", "w") as f:
-                        f.write(json.dumps(metrics, cls=CustomJsonEncoder) + "\n")
-
-                    with open(f"{output_dir}/iteration.jsonl", "w") as f:
-                        for item in C_SchedulerHook.ITERATION_STATS:
-                            f.write(json.dumps(item) + "\n")
-
-                    if C_SchedulerHook.AIC_OP_BREAKDOWN_STATS:
-                        with open(f"{output_dir}/aic_op_breakdown.jsonl", "w") as f:
-                            for item in C_SchedulerHook.AIC_OP_BREAKDOWN_STATS:
-                                f.write(
-                                    json.dumps(item, cls=CustomJsonEncoder) + "\n"
-                                )
-
-                    with open(f"{output_dir}/request.jsonl", "w") as f:
-                        for item in stats:
-                            f.write(json.dumps(asdict(item)) + "\n")
-
-                    logger.info(f"Simulation results saved to {output_dir}.")
-
+                    if _publish_profile_outputs(
+                        self,
+                        output_dir,
+                        metrics,
+                        C_SchedulerHook.ITERATION_STATS,
+                        stats,
+                        C_SchedulerHook.AIC_OP_BREAKDOWN_STATS,
+                    ):
+                        logger.info(f"Simulation results saved to {output_dir}.")
                 except Exception as e:
                     logger.error(f"Failed to dump results. Error: {e}")
             else:
@@ -1368,7 +1448,7 @@ class C_TokenizerManagerHook(BaseHook):
             # Save states before original_handle_batch_output deletes them if finished
             states = [self.rid_to_state.get(rid, None) for rid in recv_obj.rids]
             original_handle_batch_output(self, recv_obj)
-            
+
             sim_finish_times = getattr(recv_obj, "hisim_finish_times", {})
             # print(f"HISIM_DEBUG [Tok]: received hisim_finish_times {list(sim_finish_times.keys())} from {type(recv_obj).__name__}", flush=True)
             for i, rid in enumerate(recv_obj.rids):
@@ -1382,7 +1462,9 @@ class C_TokenizerManagerHook(BaseHook):
                             if "meta_info" not in out_dict:
                                 out_dict["meta_info"] = {}
                             if rid in sim_finish_times:
-                                out_dict["meta_info"]["simulation_finish_time"] = sim_finish_times[rid]
+                                out_dict["meta_info"]["simulation_finish_time"] = (
+                                    sim_finish_times[rid]
+                                )
                     except Exception as e:
                         logger.error(f"Failed to inject simulation finish time: {e}")
 
@@ -1404,7 +1486,7 @@ class C_DetokenizerManagerHook(BaseHook):
                 setattr(ret, "hisim_finish_times", sim_finish_times)
                 # print(f"HISIM_DEBUG [Detok]: propagated hisim_finish_times {list(sim_finish_times.keys())} to {type(ret).__name__}", flush=True)
             # else:
-                # print(f"HISIM_DEBUG [Detok]: NO hisim_finish_times found on {type(recv_obj).__name__}", flush=True)
+            # print(f"HISIM_DEBUG [Detok]: NO hisim_finish_times found on {type(recv_obj).__name__}", flush=True)
             return ret
 
         target.handle_batch_token_id_out = wrapped_handle_batch_token_id_out

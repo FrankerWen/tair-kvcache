@@ -81,6 +81,25 @@ class TestTraceSummaryFromHiSim:
         # mean = 0.08
         assert summary["mean_e2e_latency_ms"] == pytest.approx(80.0, abs=1e-6)
 
+    def test_tpot_uses_output_tokens_minus_one_denominator(self, tmp_hisim_dir_factory):
+        """An extra internal latency must not change the TPOT denominator."""
+        requests = [
+            _req_row(
+                "r0",
+                created=0.0,
+                last_event=1.0,
+                output_len=4,
+                # TTFT plus four post-first intervals.  The official window
+                # is divided by 4 - 1, not by the four list entries.
+                gen_latencies=[0.01, 0.01, 0.02, 0.03, 0.04],
+            )
+        ]
+        d = tmp_hisim_dir_factory(requests=requests)
+
+        summary = trace_summary_from_hisim(d)
+        assert summary["mean_tpot_ms"] == pytest.approx((0.01 + 0.02 + 0.03 + 0.04) / 3 * 1000)
+        assert summary["mean_itl_ms"] == pytest.approx(summary["mean_tpot_ms"])
+
     def test_input_throughput_uses_wall_span(self, tmp_hisim_dir_factory):
         """input_throughput = total_input / wall_span_duration."""
         requests = [

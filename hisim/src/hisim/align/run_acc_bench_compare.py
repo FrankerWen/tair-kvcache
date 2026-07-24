@@ -39,6 +39,20 @@ def env_str(name: str, default: str) -> str:
     return os.environ.get(name, default)
 
 
+def resolve_ingress_envelope_mode(
+    method_key: str, configured_mode: str | None
+) -> str:
+    """Keep the historical RPS ingress projection unless explicitly overridden."""
+    if configured_mode:
+        if configured_mode not in {"off", "auto"}:
+            raise ValueError(
+                "ingress envelope mode must be 'off' or 'auto'; "
+                f"got {configured_mode!r}"
+            )
+        return configured_mode
+    return "auto" if method_key == "rps" else "off"
+
+
 def is_finite_number(value) -> bool:
     return isinstance(value, (int, float)) and math.isfinite(float(value))
 
@@ -157,6 +171,7 @@ def write_hisim_collection_dataset(args: argparse.Namespace, out_path: Path) -> 
         "token_base": args.token_base,
         "request_id_prefix": args.request_id_prefix,
         "vocab_size": vocab_size,
+        "rids": [f"{args.request_id_prefix}_{idx:06d}" for idx in range(args.num_prompts)],
     }
 
 
@@ -176,30 +191,36 @@ def summarize_hisim_collection_dataset(args: argparse.Namespace, path: Path) -> 
 
     input_lens = [row.get("input_length") or len(row.get("input_ids") or []) for row in rows]
     output_lens = [row.get("output_length") for row in rows]
-    expected_rids = {f"{args.request_id_prefix}_{idx:06d}" for idx in range(args.num_prompts)}
-    actual_rids = {str(row.get("rid")) for row in rows}
+    rid_list = [str(row.get("rid")) for row in rows]
+    actual_rids = set(rid_list)
     if any(value != args.input_len for value in input_lens):
         raise RuntimeError(f"Reusable dataset input length mismatch: {path}")
     if any(value != args.output_len for value in output_lens):
         raise RuntimeError(f"Reusable dataset output length mismatch: {path}")
-    if actual_rids != expected_rids:
-        missing = sorted(expected_rids - actual_rids)[:3]
-        extra = sorted(actual_rids - expected_rids)[:3]
-        raise RuntimeError(
-            f"Reusable dataset rid set mismatch: {path}: missing={missing}, extra={extra}"
-        )
+    if len(actual_rids) != args.num_prompts or any(rid in {"", "None"} for rid in rid_list):
+        raise RuntimeError(f"Reusable dataset RIDs must be non-empty and unique: {path}")
 
     timestamps = [row.get("timestamp") for row in rows]
-    prefix_lens = [row.get("final_prefix_cache_len", args.prefix_len) for row in rows]
+    observed_prefix_lens = [
+        row.get("final_prefix_cache_len")
+        for row in rows
+        if row.get("final_prefix_cache_len") is not None
+    ]
+    structural_prefix_lens = [
+        row.get("shared_prefix_length", args.prefix_len) for row in rows
+    ]
     vocab_size = load_vocab_size(Path(args.model_dir))
-    return {
+    summary = {
         "path": str(path),
         "source": "reused_raw_lead_dataset",
         "num_prompts": len(rows),
         "input_len": args.input_len,
         "output_len": args.output_len,
         "prefix_len": args.prefix_len,
-        "observed_prefix_lens": sorted({int(v or 0) for v in prefix_lens}),
+        "structural_shared_prefix_lens": sorted(
+            {int(v or 0) for v in structural_prefix_lens}
+        ),
+        "observed_prefix_lens": sorted({int(v or 0) for v in observed_prefix_lens}),
         "timestamp_unit": "s",
         "first_timestamp_s": timestamps[0] if timestamps else None,
         "last_timestamp_s": timestamps[-1] if timestamps else None,
@@ -208,7 +229,35 @@ def summarize_hisim_collection_dataset(args: argparse.Namespace, path: Path) -> 
         "token_base": args.token_base,
         "request_id_prefix": args.request_id_prefix,
         "vocab_size": vocab_size,
+        "rids": rid_list,
     }
+    manifest_path = path.with_suffix(".manifest.json")
+    if manifest_path.is_file():
+        with manifest_path.open("r", encoding="utf-8") as stream:
+            manifest = json.load(stream)
+        from gsp_workload import compute_workload_sha256
+
+        computed_sha256 = compute_workload_sha256(path)
+        if manifest.get("workload_sha256") != computed_sha256:
+            raise RuntimeError(
+                "Reusable canonical workload SHA256 does not match its manifest: "
+                f"{path}"
+            )
+        summary.update(
+            {
+                "workload_manifest_path": str(manifest_path),
+                "workload_sha256": manifest.get("workload_sha256"),
+                "content_sha256": manifest.get("content_sha256"),
+                "arrival_base_sha256": manifest.get("arrival_base_sha256"),
+                "order_policy": manifest.get("order_policy"),
+                "num_groups": manifest.get("num_groups"),
+                "prompts_per_group": manifest.get("prompts_per_group"),
+                "content_seed": manifest.get("content_seed"),
+                "order_seed": manifest.get("order_seed"),
+                "arrival_seed": manifest.get("arrival_seed"),
+            }
+        )
+    return summary
 
 
 def common_env(args: argparse.Namespace) -> dict[str, str]:
@@ -260,6 +309,32 @@ def clean_real_env(env: dict[str, str]) -> dict[str, str]:
     return out
 
 
+def enable_native_collection_env(
+    args: argparse.Namespace, env: dict[str, str]
+) -> dict[str, str]:
+    out = dict(env)
+    hook_root = str(
+        Path(args.collection_hook_root)
+        if args.collection_hook_root
+        else Path(args.hisim_root) / "benchmark" / "collection" / "serving_hook"
+    )
+    hook_root_path = Path(hook_root)
+    hook_hisim_src = (
+        hook_root_path.parents[2] / "src"
+        if len(hook_root_path.parents) >= 3
+        else Path(args.hisim_root) / "src"
+    )
+    existing = out.get("PYTHONPATH", "")
+    parts = [hook_root]
+    if hook_hisim_src.exists():
+        parts.append(str(hook_hisim_src))
+    if existing:
+        parts.append(existing)
+    out["PYTHONPATH"] = ":".join(parts)
+    out["HISIM_BENCHMARK_OUT_DIR"] = str(args.collection_export_dir)
+    return out
+
+
 def base_server_args(args: argparse.Namespace, port: int) -> list[str]:
     cmd = [
         "--model-path",
@@ -270,6 +345,14 @@ def base_server_args(args: argparse.Namespace, port: int) -> list[str]:
         str(port),
         "--tp-size",
         str(args.tp_size),
+        "--ep-size",
+        str(args.ep_size),
+        "--dp-size",
+        str(args.dp_size),
+        "--moe-a2a-backend",
+        args.sglang_moe_a2a_backend,
+        "--moe-runner-backend",
+        args.sglang_moe_runner_backend,
         "--load-format",
         args.load_format,
         "--trust-remote-code",
@@ -280,6 +363,8 @@ def base_server_args(args: argparse.Namespace, port: int) -> list[str]:
         str(args.max_total_tokens),
         "--chunked-prefill-size",
         str(args.chunked_prefill_size),
+        "--random-seed",
+        str(args.sglang_random_seed),
     ]
     if args.disable_overlap_schedule:
         cmd.append("--disable-overlap-schedule")
@@ -309,10 +394,25 @@ def base_server_args(args: argparse.Namespace, port: int) -> list[str]:
         cmd.append("--enable-expert-distribution-metrics")
     if args.sglang_disable_shared_experts_fusion:
         cmd.append("--disable-shared-experts-fusion")
+    if args.ingress_envelope_mode == "auto":
+        cmd.append("--enable-metrics")
     return cmd
 
 
-def write_sim_config(args: argparse.Namespace, path: Path) -> None:
+def resolve_acc_aic_runtime_config(args: argparse.Namespace) -> dict[str, object]:
+    """Use the same actual-runtime contract as trace/AIC replay."""
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
+    from run_hisim_replay import resolve_aic_runtime_config
+
+    return resolve_aic_runtime_config(args)
+
+
+def write_sim_config(
+    args: argparse.Namespace,
+    path: Path,
+    aic_runtime_config: dict[str, object],
+) -> None:
     predictor_config = {
         "name": "aiconfigurator",
         "model_path": args.model_dir,
@@ -322,7 +422,11 @@ def write_sim_config(args: argparse.Namespace, path: Path) -> None:
         "prefill_scale_factor": args.aic_prefill_scale_factor,
         "decode_scale_factor": args.aic_decode_scale_factor,
         "workload_distribution": args.aic_workload_distribution,
+        "strict_workload_distribution": args.aic_strict_workload_distribution,
         "ignore_oom_sign": True,
+        "module_kv_cache_data_type": aic_runtime_config[
+            "module_kv_cache_data_type"
+        ],
     }
     if args.aic_moe_backend:
         predictor_config["moe_backend"] = args.aic_moe_backend
@@ -339,8 +443,18 @@ def write_sim_config(args: argparse.Namespace, path: Path) -> None:
             "tp_size": args.tp_size,
             "ep_size": args.ep_size,
             "dp_size": args.dp_size,
+            "moe_a2a_backend": args.sglang_moe_a2a_backend,
+            "moe_runner_backend": args.sglang_moe_runner_backend,
             "data_type": args.sim_data_type,
-            "kv_cache_data_type": args.sim_kv_cache_data_type,
+            "kv_cache_data_type": aic_runtime_config["kv_cache_data_type"],
+            "attention_backend": aic_runtime_config["attention_backend"],
+            "cuda_graph_enabled": aic_runtime_config["cuda_graph_enabled"],
+            "cuda_graph_padding_enabled": aic_runtime_config[
+                "cuda_graph_padding_enabled"
+            ],
+            "cuda_graph_batch_sizes": aic_runtime_config[
+                "cuda_graph_batch_sizes"
+            ],
             "backend_name": "sglang",
             "backend_version": args.aic_backend_version,
         },
@@ -367,23 +481,84 @@ def launch_server(cmd: list[str], env: dict[str, str], log_path: Path) -> subpro
     return proc
 
 
+def process_group_exists(pgid: int) -> bool:
+    """Return whether the caller can still address process group *pgid*."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def live_process_group_members(pgid: int) -> list[int] | None:
+    """Return live members, or ``None`` when /proc uses another PID namespace."""
+    members: list[int] = []
+    group_seen = False
+    for stat_path in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            raw = stat_path.read_text(encoding="utf-8")
+            fields = raw.rsplit(")", 1)[1].split()
+            state = fields[0]
+            process_group = int(fields[2])
+        except (IndexError, OSError, ValueError):
+            continue
+        if process_group != pgid:
+            continue
+        group_seen = True
+        if state != "Z":
+            members.append(int(stat_path.parent.name))
+    if group_seen or not process_group_exists(pgid):
+        return members
+    return None
+
+
+def process_group_has_live_members(pgid: int) -> bool:
+    members = live_process_group_members(pgid)
+    return process_group_exists(pgid) if members is None else bool(members)
+
+
 def stop_process(proc: subprocess.Popen | None) -> None:
-    if proc is None or proc.poll() is not None:
+    if proc is None:
+        return
+    pgid = proc.pid
+    if not process_group_has_live_members(pgid):
+        try:
+            proc.wait(timeout=0)
+        except (subprocess.TimeoutExpired, ChildProcessError):
+            pass
         return
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
         return
-    try:
-        proc.wait(timeout=15)
+    deadline = time.monotonic() + 15
+    while process_group_has_live_members(pgid) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if not process_group_has_live_members(pgid):
+        try:
+            proc.wait(timeout=0)
+        except (subprocess.TimeoutExpired, ChildProcessError):
+            pass
         return
-    except subprocess.TimeoutExpired:
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + 10
+    while process_group_has_live_members(pgid) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    remaining = live_process_group_members(pgid)
+    try:
+        proc.wait(timeout=0)
+    except (subprocess.TimeoutExpired, ChildProcessError):
         pass
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        return
-    proc.wait(timeout=10)
+    if remaining:
+        raise RuntimeError(
+            f"server process group {pgid} did not exit after SIGKILL; "
+            f"live members={remaining}"
+        )
 
 
 def url_ok(url: str, timeout_s: float = 2.0) -> bool:
@@ -438,7 +613,7 @@ def build_bench_client_cmd(
     request_id_prefix: str | None = None,
     warmup_rid_prefix: str | None = None,
 ) -> list[str]:
-    return [
+    cmd = [
         args.python,
         "-m",
         "hisim.simulation.bench_serving",
@@ -476,6 +651,49 @@ def build_bench_client_cmd(
         "--output-file",
         str(output_file),
     ]
+    if bench_mode == "normal":
+        # The ACC driver may intentionally export auto ingress settings for the
+        # simulation client.  Keep those environment defaults from leaking into
+        # the real baseline, whose client timestamps already include ingress.
+        cmd.extend(
+            [
+                "--simulation-ingress-envelope-mode",
+                "off",
+                "--simulation-ingress-envelope-ms",
+                "0",
+            ]
+        )
+    if bench_mode == "simulation" and args.ingress_envelope_ms > 0:
+        cmd.extend(
+            [
+                "--simulation-ingress-envelope-ms",
+                str(args.ingress_envelope_ms),
+                "--simulation-ingress-envelope-source",
+                args.ingress_envelope_source,
+            ]
+        )
+    if bench_mode == "simulation" and args.ingress_envelope_mode == "auto":
+        cmd.extend(["--simulation-ingress-envelope-mode", "auto"])
+        if args.ingress_profile_dir:
+            cmd.extend(["--simulation-ingress-profile-dir", args.ingress_profile_dir])
+        cmd.extend(["--simulation-ingress-probe-sizes", str(args.ingress_probe_sizes)])
+        cmd.extend(["--simulation-ingress-probe-repeats", str(args.ingress_probe_repeats)])
+    if getattr(args, "session_prefix_prewarm", False):
+        workload_path = getattr(args, "workload_path", None) or args.dataset_path
+        cmd.extend(
+            [
+                "--session-prefix-prewarm",
+                "--session-prefix-prewarm-workload-path",
+                str(workload_path),
+                "--session-prefix-warmup-rid-prefix",
+                getattr(
+                    args,
+                    "session_prefix_warmup_rid_prefix",
+                    "session_prefix_warmup",
+                ),
+            ]
+        )
+    return cmd
 
 
 def run_bench_client(
@@ -498,7 +716,10 @@ def run_bench_client(
         warmup_requests=warmup_requests,
         output_file=output_file,
     )
-    if args.acc_bench_flush_cache:
+    # The simulation server is freshly launched and already has an empty cache.
+    # Its TP/EP control response can block after every rank finishes flushing,
+    # so keep the explicit pre-benchmark flush on the real client only.
+    if args.acc_bench_flush_cache and bench_mode == "normal":
         cmd.append("--flush-cache")
     stdout_log.parent.mkdir(parents=True, exist_ok=True)
     with stdout_log.open("w", encoding="utf-8") as f:
@@ -549,6 +770,99 @@ def run_manual_real_warmup(args: argparse.Namespace) -> None:
             for line in response.iter_lines():
                 if line and line.strip() == b"data: [DONE]":
                     break
+
+
+def trigger_native_collection_export(
+    args: argparse.Namespace, *, port: int, commands: dict
+) -> dict:
+    url = f"http://{args.host}:{port}/start_profile"
+    response = requests.get(url, timeout=args.collection_profile_timeout)
+    response.raise_for_status()
+    payload: dict[str, object]
+    try:
+        payload = response.json()
+    except Exception:
+        payload = {"text": response.text[:1000]}
+    record_command(
+        commands,
+        "real_collection_export",
+        ["GET", url],
+        ran=True,
+        status_code=response.status_code,
+        response=payload,
+    )
+    return {
+        "schema": "hisim_acc_native_collection_export.v1",
+        "url": url,
+        "status_code": response.status_code,
+        "response": payload,
+    }
+
+
+def materialize_real_collection_dataset(args: argparse.Namespace) -> Path:
+    files = sorted(args.collection_export_dir.glob("*.requests.jsonl"))
+    if not files:
+        raise RuntimeError(
+            "Native collection did not produce any *.requests.jsonl files under "
+            f"{args.collection_export_dir}"
+        )
+
+    expected_rids = {
+        f"{args.request_id_prefix}_{idx:06d}" for idx in range(args.num_prompts)
+    }
+    rows_by_rid: dict[str, dict] = {}
+    duplicate_rids: set[str] = set()
+    for path in files:
+        with path.open("r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    continue
+                rid = str(row.get("rid", ""))
+                if rid not in expected_rids:
+                    continue
+                if rid in rows_by_rid:
+                    duplicate_rids.add(rid)
+                    continue
+                rows_by_rid[rid] = row
+
+    missing = sorted(expected_rids - set(rows_by_rid))
+    if missing:
+        raise RuntimeError(
+            "Native collection is missing official ACC request rows: "
+            f"missing_count={len(missing)}, examples={missing[:5]}"
+        )
+
+    def ts_key(row: dict) -> tuple[float, str]:
+        raw_ts = row.get("created_time", row.get("timestamp", 0.0))
+        try:
+            ts = float(raw_ts)
+        except Exception:
+            ts = 0.0
+        return (ts, str(row.get("rid", "")))
+
+    rows = sorted(rows_by_rid.values(), key=ts_key)
+    args.collection_dataset_path.parent.mkdir(parents=True, exist_ok=True)
+    with args.collection_dataset_path.open("w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row, sort_keys=True) + "\n")
+
+    write_json(
+        args.collection_dataset_path.with_suffix(".summary.json"),
+        {
+            "schema": "hisim_acc_real_collection_dataset.v1",
+            "source_files": [str(path) for path in files],
+            "dataset_path": str(args.collection_dataset_path),
+            "num_rows": len(rows),
+            "expected_rows": args.num_prompts,
+            "duplicate_rids_ignored": sorted(duplicate_rids),
+            "first_timestamp": rows[0].get("created_time", rows[0].get("timestamp")),
+            "last_timestamp": rows[-1].get("created_time", rows[-1].get("timestamp")),
+        },
+    )
+    return args.collection_dataset_path
 
 
 def latest_jsonl(path: Path) -> dict:
@@ -634,12 +948,38 @@ def validate_reusable_raw_metrics(args: argparse.Namespace, metrics: dict, path:
 
     rids = metrics.get("rids")
     if isinstance(rids, list) and rids:
-        expected_rids = {f"{args.request_id_prefix}_{idx:06d}" for idx in range(args.num_prompts)}
+        expected_rids = set(
+            getattr(args, "expected_dataset_rids", None)
+            or (
+                f"{args.request_id_prefix}_{idx:06d}"
+                for idx in range(args.num_prompts)
+            )
+        )
         actual_rids = set(rids)
         if actual_rids != expected_rids:
             missing = sorted(expected_rids - actual_rids)[:3]
             extra = sorted(actual_rids - expected_rids)[:3]
             problems.append(f"rid set mismatch, missing={missing}, extra={extra}")
+
+    prewarm = metrics.get("session_prefix_prewarm")
+    if getattr(args, "session_prefix_prewarm", False):
+        if not isinstance(prewarm, dict):
+            problems.append("session_prefix_prewarm evidence is missing")
+        else:
+            expected_groups = int(getattr(args, "num_groups", 0) or 0)
+            if prewarm.get("request_count") != expected_groups:
+                problems.append(
+                    "session_prefix_prewarm request_count="
+                    f"{prewarm.get('request_count')!r}, expected {expected_groups}"
+                )
+            if prewarm.get("successful_request_count") != expected_groups:
+                problems.append(
+                    "session_prefix_prewarm successful_request_count="
+                    f"{prewarm.get('successful_request_count')!r}, "
+                    f"expected {expected_groups}"
+                )
+    elif prewarm:
+        problems.append("unexpected session_prefix_prewarm evidence")
 
     for key in METRIC_KEYS:
         if not is_finite_number(metrics.get(key)):
@@ -668,6 +1008,7 @@ def build_mape_report(
     raw_output: Path,
     sim_output: Path,
     prediction: str = "hisim_aic",
+    ingress_envelope: dict | None = None,
 ) -> dict:
     metrics = {}
     mape_values = []
@@ -683,7 +1024,7 @@ def build_mape_report(
             prediction: pred_value,
             "mape_percent": mape,
         }
-    return {
+    report = {
         "schema": "hisim_acc_bench_compare.v2",
         "baseline": baseline,
         "prediction": prediction,
@@ -715,6 +1056,9 @@ def build_mape_report(
             "raw_reuse_source": str(args.reuse_raw_output) if args.reuse_raw_output else None,
         },
     }
+    if ingress_envelope:
+        report["ingress_envelope"] = ingress_envelope
+    return report
 
 
 def write_json(path: Path, data: dict) -> None:
@@ -791,10 +1135,41 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--prefix-len", type=int, default=0)
     parser.add_argument("--num-prompts", type=int, required=True)
     parser.add_argument("--request-rate", type=float, required=True)
+    parser.add_argument(
+        "--workload-path",
+        type=Path,
+        default=(Path(env_str("CANONICAL_WORKLOAD_PATH", "")) if env_str("CANONICAL_WORKLOAD_PATH", "") else None),
+        help="Canonical GSP JSONL consumed unchanged by real, HiSim, and HiSim+AIC.",
+    )
+    parser.add_argument(
+        "--order-policy",
+        choices=["legacy", "blocked", "mixed", "round_robin"],
+        default=env_str("GSP_ORDER_POLICY", "legacy"),
+    )
+    parser.add_argument("--num-groups", type=int, default=int(env_str("GSP_NUM_GROUPS", "1")))
+    parser.add_argument(
+        "--prompts-per-group",
+        type=int,
+        default=int(env_str("GSP_PROMPTS_PER_GROUP", "1")),
+    )
+    parser.add_argument("--content-seed", type=int, default=int(env_str("GSP_CONTENT_SEED", "11")))
+    parser.add_argument("--order-seed", type=int, default=int(env_str("GSP_ORDER_SEED", "11")))
+    parser.add_argument("--arrival-seed", type=int, default=int(env_str("GSP_ARRIVAL_SEED", "11")))
+    parser.add_argument(
+        "--session-prefix-prewarm",
+        action=argparse.BooleanOptionalAction,
+        default=env_bool("GSP_SESSION_PREFIX_PREWARM", False),
+    )
     parser.add_argument("--seed", type=int, default=int(env_str("ACC_BENCH_SEED", "1")))
     parser.add_argument("--token-base", type=int, default=int(env_str("GENERATE_TOKEN_BASE", "1000")))
     parser.add_argument("--request-id-prefix", default=env_str("BENCH_REQUEST_ID_PREFIX", "acc_bench"))
     parser.add_argument("--warmup-rid-prefix", default=env_str("ACC_BENCH_WARMUP_RID_PREFIX", "acc_bench_warmup"))
+    parser.add_argument(
+        "--session-prefix-warmup-rid-prefix",
+        default=env_str(
+            "GSP_SESSION_PREFIX_WARMUP_RID_PREFIX", "session_prefix_warmup"
+        ),
+    )
     parser.add_argument("--host", default=env_str("HOST", "127.0.0.1"))
     parser.add_argument("--real-port", type=int, default=int(env_str("ACC_BENCH_REAL_PORT", env_str("PORT", "31020"))))
     parser.add_argument("--sim-port", type=int, default=int(env_str("ACC_BENCH_SIM_PORT", "31022")))
@@ -811,10 +1186,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tp-size", type=int, default=int(env_str("TP_SIZE", "1")))
     parser.add_argument("--ep-size", type=int, default=int(env_str("EP_SIZE", "1")))
     parser.add_argument("--dp-size", type=int, default=int(env_str("DP_SIZE", "1")))
+    parser.add_argument(
+        "--sglang-moe-a2a-backend",
+        default=env_str("SGLANG_MOE_A2A_BACKEND", "none"),
+    )
+    parser.add_argument(
+        "--sglang-moe-runner-backend",
+        default=env_str("SGLANG_MOE_RUNNER_BACKEND", "auto"),
+    )
     parser.add_argument("--load-format", default=env_str("LOAD_FORMAT", "dummy"))
     parser.add_argument("--mem-fraction-static", default=env_str("MEM_FRACTION_STATIC", "0.70"))
     parser.add_argument("--max-total-tokens", default=env_str("MAX_TOTAL_TOKENS", "655360"))
     parser.add_argument("--chunked-prefill-size", default=env_str("CHUNKED_PREFILL_SIZE", "8192"))
+    parser.add_argument(
+        "--sglang-random-seed",
+        type=int,
+        default=int(env_str("SGLANG_RANDOM_SEED", "1")),
+    )
     parser.add_argument("--cache-root", default=env_str("HISIM_SGLANG_CACHE_ROOT", "/tmp/hisim_sglang_cache"))
     parser.add_argument("--cuda-visible-devices", default=env_str("CUDA_VISIBLE_DEVICES", env_str("REAL_CUDA_VISIBLE_DEVICES", "4")))
     parser.add_argument("--server-ready-timeout", type=int, default=int(env_str("SERVER_READY_TIMEOUT", "180")))
@@ -833,11 +1221,49 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--expert-distribution-recorder-buffer-size", default=env_str("EXPERT_DISTRIBUTION_RECORDER_BUFFER_SIZE", ""))
     parser.add_argument("--enable-expert-distribution-metrics", action=argparse.BooleanOptionalAction, default=env_bool("ENABLE_EXPERT_DISTRIBUTION_METRICS", False))
     parser.add_argument("--sglang-disable-shared-experts-fusion", action=argparse.BooleanOptionalAction, default=env_bool("SGLANG_DISABLE_SHARED_EXPERTS_FUSION", False))
-    parser.add_argument("--aic-sim-accelerator-name", default=env_str("AIC_SIM_ACCELERATOR_NAME", "NVIDIA H100 SXM"))
-    parser.add_argument("--aic-device-name", default=env_str("AIC_DEVICE_NAME", "h100_sxm"))
+    parser.add_argument("--aic-sim-accelerator-name", default=env_str("AIC_SIM_ACCELERATOR_NAME", "NVIDIA H100 PCIe"))
+    parser.add_argument("--aic-device-name", default=env_str("AIC_DEVICE_NAME", "h100_pcie"))
     parser.add_argument("--aic-database-mode", default=env_str("AIC_DATABASE_MODE", "HYBRID"))
     parser.add_argument("--aic-database-path", default=env_str("AIC_DATABASE_PATH", ""))
     parser.add_argument("--aic-workload-distribution", default=env_str("AIC_WORKLOAD_DISTRIBUTION", "balanced"))
+    parser.add_argument(
+        "--aic-strict-workload-distribution",
+        action=argparse.BooleanOptionalAction,
+        default=env_bool("AIC_STRICT_WORKLOAD_DISTRIBUTION", False),
+        help="Fail instead of falling back when the requested AIC MoE distribution is unavailable.",
+    )
+    parser.add_argument(
+        "--attention-backend",
+        default=env_str("SGLANG_ATTENTION_BACKEND", ""),
+        help="Manual attention backend override; otherwise inherit the actual run.",
+    )
+    parser.add_argument(
+        "--kv-cache-dtype",
+        default=env_str("SGLANG_KV_CACHE_DTYPE", ""),
+        help="Manual runtime KV cache dtype override; otherwise inherit the actual run.",
+    )
+    parser.add_argument(
+        "--aic-module-kv-cache-dtype",
+        default=env_str("AIC_MODULE_KV_CACHE_DTYPE", "FP8"),
+        help="Compatibility lookup dtype for legacy WideEP MLA module tables.",
+    )
+    parser.add_argument(
+        "--cuda-graph-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Manual predictor-side CUDA Graph enable override.",
+    )
+    parser.add_argument(
+        "--cuda-graph-padding-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Manual predictor-side CUDA Graph padding override.",
+    )
+    parser.add_argument(
+        "--cuda-graph-batch-sizes",
+        default=None,
+        help="Comma-separated predictor-side CUDA Graph capture batch sizes.",
+    )
     parser.add_argument("--aic-prefill-scale-factor", type=float, default=float(env_str("AIC_PREFILL_SCALE_FACTOR", "1.0")))
     parser.add_argument("--aic-decode-scale-factor", type=float, default=float(env_str("AIC_DECODE_SCALE_FACTOR", "1.0")))
     parser.add_argument("--aic-moe-backend", default=env_str("AIC_MOE_BACKEND", ""))
@@ -862,13 +1288,108 @@ def parse_args() -> argparse.Namespace:
         help="Reuse the canonical raw-lead hisim-collection dataset instead of writing a new ACC dataset.",
     )
     parser.add_argument(
+        "--acc-dataset-source",
+        choices=["generated", "real-collection"],
+        default=env_str("ACC_BENCH_DATASET_SOURCE", "generated"),
+        help=(
+            "Dataset used by HiSim simulation. 'generated' keeps the existing "
+            "prebuilt workload path. 'real-collection' enables the native HiSim "
+            "SGLang collection hook for the real raw run, exports the observed "
+            "requests, and replays that exported dataset in simulation."
+        ),
+    )
+    parser.add_argument(
+        "--collection-profile-timeout",
+        type=int,
+        default=int(env_str("ACC_COLLECTION_PROFILE_TIMEOUT", "60")),
+        help="Timeout in seconds for the native collection /start_profile export.",
+    )
+    parser.add_argument(
+        "--collection-hook-root",
+        default=env_str("ACC_COLLECTION_HOOK_ROOT", ""),
+        help=(
+            "Optional path to benchmark/collection/serving_hook. Use this to test "
+            "the official native collection hook independently from --hisim-root."
+        ),
+    )
+    parser.add_argument(
         "--hisim-only",
         action=argparse.BooleanOptionalAction,
         default=env_bool("ACC_BENCH_HISIM_ONLY", False),
         help="Only refresh the non-AIC HiSim actual-duration simulation artifact.",
     )
+    parser.add_argument(
+        "--ingress-envelope-ms",
+        type=float,
+        default=float(
+            env_str(
+                "HISIM_SIMULATION_INGRESS_ENVELOPE_MS",
+                env_str("ACC_INGRESS_ENVELOPE_MS", "0"),
+            )
+        ),
+        help=(
+            "Add a fixed, independently measured client-to-server ingress delay to "
+            "simulation TTFT and E2E after simulation. Scheduler arrivals, TPOT, ITL, "
+            "and throughput remain unchanged. Intended for RPS diagnostics."
+        ),
+    )
+    parser.add_argument(
+        "--ingress-envelope-source",
+        default=env_str(
+            "HISIM_SIMULATION_INGRESS_ENVELOPE_SOURCE",
+            env_str("ACC_INGRESS_ENVELOPE_SOURCE", "explicit_fixed_ms"),
+        ),
+        help="Audit label describing where --ingress-envelope-ms came from.",
+    )
+    parser.add_argument(
+        "--ingress-envelope-mode",
+        choices=["off", "auto"],
+        default=env_str(
+            "HISIM_SIMULATION_INGRESS_ENVELOPE_MODE",
+            env_str("ACC_INGRESS_ENVELOPE_MODE", ""),
+        )
+        or None,
+        help=(
+            "Pass automatic ingress probing through to simulation bench_serving. "
+            "Defaults to auto for RPS and off for single-batch; explicit CLI or "
+            "environment configuration takes precedence."
+        ),
+    )
+    parser.add_argument(
+        "--ingress-profile-dir",
+        default=env_str(
+            "HISIM_SIMULATION_INGRESS_PROFILE_DIR",
+            env_str("ACC_INGRESS_PROFILE_DIR", ""),
+        ),
+        help="Cache directory for automatic simulation ingress profiles.",
+    )
+    parser.add_argument(
+        "--ingress-probe-sizes",
+        type=int,
+        default=int(
+            env_str(
+                "HISIM_SIMULATION_INGRESS_PROBE_SIZES",
+                env_str("ACC_INGRESS_PROBE_SIZES", "3"),
+            )
+        ),
+        help="Maximum representative input lengths sampled by automatic probing.",
+    )
+    parser.add_argument(
+        "--ingress-probe-repeats",
+        type=int,
+        default=int(
+            env_str(
+                "HISIM_SIMULATION_INGRESS_PROBE_REPEATS",
+                env_str("ACC_INGRESS_PROBE_REPEATS", "3"),
+            )
+        ),
+        help="Probe repetitions per representative input length.",
+    )
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
+    args.ingress_envelope_mode = resolve_ingress_envelope_mode(
+        args.method_key, args.ingress_envelope_mode
+    )
 
     bench_root = Path(args.run_root) / "acc_bench"
     args.bench_root = bench_root
@@ -876,19 +1397,74 @@ def parse_args() -> argparse.Namespace:
     args.hisim_dir = bench_root / "hisim"
     args.sim_dir = bench_root / "hisim_aic"
     args.compare_dir = bench_root / "compare"
-    args.dataset_path = args.reuse_dataset_path or (bench_root / "dataset.jsonl")
+    args.dataset_path = args.reuse_dataset_path or args.workload_path or (bench_root / "dataset.jsonl")
+    args.generated_dataset_path = args.dataset_path
+    args.collection_export_dir = bench_root / "real_collection"
+    args.collection_dataset_path = args.collection_export_dir / "requests.jsonl"
+    args.actual_dir = Path(args.run_root) / "actual"
     return args
 
 
 def main() -> int:
     args = parse_args()
+    if args.ingress_envelope_ms < 0 or not math.isfinite(args.ingress_envelope_ms):
+        raise ValueError("--ingress-envelope-ms must be finite and non-negative")
+    if args.ingress_probe_sizes <= 0:
+        raise ValueError("--ingress-probe-sizes must be positive")
+    if args.ingress_probe_repeats <= 0:
+        raise ValueError("--ingress-probe-repeats must be positive")
+    if (
+        args.ingress_envelope_ms > 0 or args.ingress_envelope_mode == "auto"
+    ) and args.method_key != "rps":
+        raise ValueError("ingress envelope is only supported for RPS ACC diagnostics")
     env = common_env(args)
     prepare_model(args, env)
+    aic_runtime_config = resolve_acc_aic_runtime_config(args)
+
+    if (
+        args.acc_dataset_source == "real-collection"
+        and args.reuse_raw_output
+        and not args.reuse_dataset_path
+    ):
+        raise RuntimeError(
+            "--acc-dataset-source real-collection requires a real raw run to export "
+            "the collection dataset. When reusing raw metrics, also pass "
+            "--reuse-dataset-path pointing at an existing collected requests.jsonl."
+        )
 
     if args.reuse_dataset_path:
         dataset_info = summarize_hisim_collection_dataset(args, Path(args.dataset_path))
+    elif args.workload_path:
+        from gsp_workload import materialize_workload
+
+        manifest = materialize_workload(
+            args.workload_path,
+            order_policy=args.order_policy,
+            num_groups=args.num_groups,
+            prompts_per_group=args.prompts_per_group,
+            num_prompts=args.num_prompts,
+            content_seed=args.content_seed,
+            order_seed=args.order_seed,
+            arrival_seed=args.arrival_seed,
+            request_rate=args.request_rate,
+            input_length=args.input_len,
+            output_length=args.output_len,
+            shared_prefix_length=args.prefix_len,
+            vocab_size=load_vocab_size(Path(args.model_dir)),
+            rid_prefix=args.request_id_prefix,
+            session_prefix_prewarm=args.session_prefix_prewarm,
+        )
+        if manifest["num_prompts"] != args.num_prompts:
+            raise RuntimeError(
+                "canonical workload N does not match --num-prompts: "
+                f"{manifest['num_prompts']} != {args.num_prompts}"
+            )
+        dataset_info = summarize_hisim_collection_dataset(args, args.workload_path)
+        dataset_info["source"] = "canonical_gsp_workload"
     else:
         dataset_info = write_hisim_collection_dataset(args, Path(args.dataset_path))
+        dataset_info["source"] = "generated_acc_bench_workload"
+    args.expected_dataset_rids = list(dataset_info.get("rids") or [])
     write_json(args.bench_root / "dataset_summary.json", dataset_info)
 
     raw_output = args.real_dir / "bench_metrics.jsonl"
@@ -974,13 +1550,28 @@ def main() -> int:
     else:
         try:
             real_env = clean_real_env(env)
+            real_client_env = clean_real_env(env)
+            if args.acc_dataset_source == "real-collection":
+                if args.collection_export_dir.exists():
+                    shutil.rmtree(args.collection_export_dir)
+                args.collection_export_dir.mkdir(parents=True, exist_ok=True)
+                real_env = enable_native_collection_env(args, real_env)
             real_cmd = [
                 args.python,
                 "-m",
                 "sglang.launch_server",
                 *base_server_args(args, args.real_port),
             ]
-            record_command(commands, "raw_server", real_cmd, ran=True)
+            record_command(
+                commands,
+                "raw_server",
+                real_cmd,
+                ran=True,
+                native_collection_enabled=args.acc_dataset_source == "real-collection",
+                collection_export_dir=str(args.collection_export_dir)
+                if args.acc_dataset_source == "real-collection"
+                else None,
+            )
             raw_proc = launch_server(real_cmd, real_env, args.real_dir / "server.log")
             wait_for_server(
                 raw_proc,
@@ -996,9 +1587,29 @@ def main() -> int:
                 warmup_requests=args.acc_real_warmup_requests,
                 output_file=raw_output,
                 stdout_log=args.real_dir / "bench.stdout.log",
-                env=real_env,
+                env=real_client_env,
             )
             record_command(commands, "raw_client", raw_client_cmd, ran=True)
+            if args.acc_dataset_source == "real-collection":
+                export_info = trigger_native_collection_export(
+                    args, port=args.real_port, commands=commands
+                )
+                collected_dataset_path = materialize_real_collection_dataset(args)
+                args.dataset_path = collected_dataset_path
+                collection_dataset_info = summarize_hisim_collection_dataset(
+                    args, collected_dataset_path
+                )
+                collection_dataset_info.update(
+                    {
+                        "source": "real_sglang_native_collection",
+                        "raw_client_dataset_path": str(args.generated_dataset_path),
+                        "collection_export_dir": str(args.collection_export_dir),
+                        "collection_export": export_info,
+                    }
+                )
+                dataset_info = collection_dataset_info
+                commands["dataset"] = dataset_info
+                write_json(args.bench_root / "dataset_summary.json", dataset_info)
         finally:
             stop_process(raw_proc)
         raw_metrics = latest_jsonl(raw_output)
@@ -1008,7 +1619,7 @@ def main() -> int:
     hisim_trace_batches_path = trace_replay_batches_path(args)
     if args.method_key == "rps" and hisim_trace_batches_path.exists():
         hisim_config_path = args.hisim_dir / "sim_config.json"
-        write_sim_config(args, hisim_config_path)
+        write_sim_config(args, hisim_config_path, aic_runtime_config)
         hisim_output_dir = args.hisim_dir / "hisim_output"
         if hisim_output_dir.exists():
             shutil.rmtree(hisim_output_dir)
@@ -1086,6 +1697,7 @@ def main() -> int:
             raw_output=raw_output,
             sim_output=hisim_actual_output,
             prediction="hisim",
+            ingress_envelope=hisim_actual_metrics.get("simulation_ingress_envelope"),
         )
         write_json(args.compare_dir / "acc_bench_hisim_mape.json", hisim_report)
         write_json(
@@ -1136,7 +1748,7 @@ def main() -> int:
         return 0
 
     sim_config_path = args.sim_dir / "sim_config.json"
-    write_sim_config(args, sim_config_path)
+    write_sim_config(args, sim_config_path, aic_runtime_config)
     sim_output_dir = args.sim_dir / "hisim_output"
     if sim_output_dir.exists():
         shutil.rmtree(sim_output_dir)
@@ -1200,6 +1812,7 @@ def main() -> int:
         dataset_info=dataset_info,
         raw_output=raw_output,
         sim_output=sim_output,
+        ingress_envelope=sim_metrics.get("simulation_ingress_envelope"),
     )
     write_json(args.compare_dir / "acc_bench_mape.json", report)
     write_json(
