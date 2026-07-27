@@ -60,9 +60,10 @@ ENV_DEFAULTS = {
     "HISIM_REPLAY_DURATION_SOURCE": "torch_profile_gpu_kernel_total",
     "AIC_HISIM_REPLAY": "1",
     "AIC_REPLAY_DURATION_SOURCE": "actual",
-    "AIC_SIM_ACCELERATOR_NAME": "NVIDIA H100 SXM",
-    "AIC_DEVICE_NAME": "h100_sxm",
+    "AIC_SIM_ACCELERATOR_NAME": "NVIDIA H100 PCIe",
+    "AIC_DEVICE_NAME": "h100_pcie",
     "AIC_DATABASE_MODE": "HYBRID",
+    "AIC_STRICT_WORKLOAD_DISTRIBUTION": "0",
     "SGLANG_EP_DISPATCH_ALGORITHM": "fake",
     "SGLANG_DISABLE_SHARED_EXPERTS_FUSION": "1",
     "AIC_WORKLOAD_DISTRIBUTION": "balanced",
@@ -760,7 +761,7 @@ def is_aic_config_stale(run_root: Path, env: dict) -> bool:
 
     # 1. Compare GPU Model / Accelerator Name
     past_device = config.get("device_name")
-    current_device = env.get("AIC_DEVICE_NAME", "h100_sxm")
+    current_device = env.get("AIC_DEVICE_NAME", ENV_DEFAULTS["AIC_DEVICE_NAME"])
     if past_device and current_device and past_device != current_device:
         print(
             f"[sweeps] AIC replay config invalidated for {run_root.name}: "
@@ -775,6 +776,17 @@ def is_aic_config_stale(run_root: Path, env: dict) -> bool:
         print(
             f"[sweeps] AIC replay config invalidated for {run_root.name}: "
             f"Workload distribution changed ({past_dist!r} -> {current_dist!r})"
+        )
+        return True
+
+    past_strict = config.get("strict_workload_distribution")
+    current_strict = str(
+        env.get("AIC_STRICT_WORKLOAD_DISTRIBUTION", ENV_DEFAULTS["AIC_STRICT_WORKLOAD_DISTRIBUTION"])
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    if past_strict is not None and bool(past_strict) != current_strict:
+        print(
+            f"[sweeps] AIC replay config invalidated for {run_root.name}: "
+            f"strict_workload_distribution changed ({bool(past_strict)!r} -> {current_strict!r})"
         )
         return True
 
@@ -934,8 +946,14 @@ def check_scenario_method_results(
         if aic_config is None:
             point_issues.append("hisim_aic_predictor_config event missing")
         else:
-            if aic_config.get("device_name") != "h100_sxm":
-                point_issues.append(f"AIC device_name={aic_config.get('device_name')!r}, expected 'h100_sxm'")
+            expected_aic_device = env.get(
+                "AIC_DEVICE_NAME", ENV_DEFAULTS["AIC_DEVICE_NAME"]
+            )
+            if aic_config.get("device_name") != expected_aic_device:
+                point_issues.append(
+                    f"AIC device_name={aic_config.get('device_name')!r}, "
+                    f"expected {expected_aic_device!r}"
+                )
             if aic_config.get("backend_version") != "0.5.9":
                 point_issues.append(
                     f"AIC backend_version={aic_config.get('backend_version')!r}, expected '0.5.9'"
@@ -944,6 +962,20 @@ def check_scenario_method_results(
                 point_issues.append(
                     "AIC workload_distribution="
                     f"{aic_config.get('workload_distribution')!r}, expected {expected_aic_distribution!r}"
+                )
+            expected_aic_strict = str(
+                env.get(
+                    "AIC_STRICT_WORKLOAD_DISTRIBUTION",
+                    ENV_DEFAULTS["AIC_STRICT_WORKLOAD_DISTRIBUTION"],
+                )
+            ).strip().lower() in {"1", "true", "yes", "on"}
+            if aic_config.get("strict_workload_distribution") is None or bool(
+                aic_config.get("strict_workload_distribution")
+            ) != expected_aic_strict:
+                point_issues.append(
+                    "AIC strict_workload_distribution="
+                    f"{aic_config.get('strict_workload_distribution')!r}, "
+                    f"expected {expected_aic_strict!r}"
                 )
             if aic_config.get("deepgemm_disabled") is not expected_aic_deepgemm_disabled:
                 point_issues.append(

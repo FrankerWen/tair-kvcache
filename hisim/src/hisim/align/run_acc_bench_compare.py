@@ -322,6 +322,7 @@ def write_sim_config(args: argparse.Namespace, path: Path) -> None:
         "prefill_scale_factor": args.aic_prefill_scale_factor,
         "decode_scale_factor": args.aic_decode_scale_factor,
         "workload_distribution": args.aic_workload_distribution,
+        "strict_workload_distribution": args.aic_strict_workload_distribution,
         "ignore_oom_sign": True,
     }
     if args.aic_moe_backend:
@@ -833,11 +834,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--expert-distribution-recorder-buffer-size", default=env_str("EXPERT_DISTRIBUTION_RECORDER_BUFFER_SIZE", ""))
     parser.add_argument("--enable-expert-distribution-metrics", action=argparse.BooleanOptionalAction, default=env_bool("ENABLE_EXPERT_DISTRIBUTION_METRICS", False))
     parser.add_argument("--sglang-disable-shared-experts-fusion", action=argparse.BooleanOptionalAction, default=env_bool("SGLANG_DISABLE_SHARED_EXPERTS_FUSION", False))
-    parser.add_argument("--aic-sim-accelerator-name", default=env_str("AIC_SIM_ACCELERATOR_NAME", "NVIDIA H100 SXM"))
-    parser.add_argument("--aic-device-name", default=env_str("AIC_DEVICE_NAME", "h100_sxm"))
+    parser.add_argument("--aic-sim-accelerator-name", default=env_str("AIC_SIM_ACCELERATOR_NAME", "NVIDIA H100 PCIe"))
+    parser.add_argument("--aic-device-name", default=env_str("AIC_DEVICE_NAME", "h100_pcie"))
     parser.add_argument("--aic-database-mode", default=env_str("AIC_DATABASE_MODE", "HYBRID"))
     parser.add_argument("--aic-database-path", default=env_str("AIC_DATABASE_PATH", ""))
     parser.add_argument("--aic-workload-distribution", default=env_str("AIC_WORKLOAD_DISTRIBUTION", "balanced"))
+    parser.add_argument(
+        "--aic-strict-workload-distribution",
+        action=argparse.BooleanOptionalAction,
+        default=env_bool("AIC_STRICT_WORKLOAD_DISTRIBUTION", False),
+        help="Require the requested MoE distribution and shape; never fall back.",
+    )
     parser.add_argument("--aic-prefill-scale-factor", type=float, default=float(env_str("AIC_PREFILL_SCALE_FACTOR", "1.0")))
     parser.add_argument("--aic-decode-scale-factor", type=float, default=float(env_str("AIC_DECODE_SCALE_FACTOR", "1.0")))
     parser.add_argument("--aic-moe-backend", default=env_str("AIC_MOE_BACKEND", ""))

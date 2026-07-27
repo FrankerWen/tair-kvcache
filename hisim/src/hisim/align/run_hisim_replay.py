@@ -61,17 +61,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--load-format", default="dummy")
     parser.add_argument("--backend-version", default="0.5.9")
-    parser.add_argument("--sim-accelerator-name", default="NVIDIA H100 SXM")
+    parser.add_argument("--sim-accelerator-name", default="NVIDIA H100 PCIe")
     parser.add_argument(
         "--predictor-source",
         choices=["trace_replay", "aiconfigurator"],
         default="trace_replay",
         help="Use collected batch durations for the standard replay, or native AIC timing prediction.",
     )
-    parser.add_argument("--aic-device-name", default="h100_sxm")
+    parser.add_argument("--aic-device-name", default="h100_pcie")
     parser.add_argument("--aic-database-mode", default="HYBRID")
     parser.add_argument("--aic-database-path", default=None)
     parser.add_argument("--aic-workload-distribution", default="balanced")
+    parser.add_argument(
+        "--aic-strict-workload-distribution",
+        action="store_true",
+        help="Require the requested MoE distribution and shape; never fall back.",
+    )
     parser.add_argument("--aic-moe-backend", default=None)
     parser.add_argument("--aic-prefill-scale-factor", type=float, default=1.0)
     parser.add_argument("--aic-decode-scale-factor", type=float, default=1.0)
@@ -191,6 +196,7 @@ def write_sim_config(args: argparse.Namespace, out_dir: Path) -> Path:
         "prefill_scale_factor": args.aic_prefill_scale_factor,
         "decode_scale_factor": args.aic_decode_scale_factor,
         "workload_distribution": args.aic_workload_distribution,
+        "strict_workload_distribution": args.aic_strict_workload_distribution,
         "ignore_oom_sign": True,
     }
     if args.aic_database_path:
@@ -731,6 +737,7 @@ def main() -> None:
             database_mode=args.aic_database_mode,
             database_path=args.aic_database_path,
             workload_distribution=args.aic_workload_distribution,
+            strict_workload_distribution=args.aic_strict_workload_distribution,
             moe_backend=args.aic_moe_backend,
             prefill_scale_factor=args.aic_prefill_scale_factor,
             decode_scale_factor=args.aic_decode_scale_factor,
