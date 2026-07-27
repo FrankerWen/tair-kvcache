@@ -40,6 +40,10 @@ class SchedulerConfig:
     # framework backend
     backend_name: str = "sglang"
     backend_version: Optional[str] = None
+    attention_backend: Optional[str] = None
+    cuda_graph_enabled: bool = False
+    cuda_graph_padding_enabled: bool = False
+    cuda_graph_batch_sizes: list[int] = field(default_factory=list)
 
 
 class MockSimulationMode(Enum):

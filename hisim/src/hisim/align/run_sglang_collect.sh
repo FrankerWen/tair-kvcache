@@ -17,6 +17,8 @@ ACTUAL_DIR="${ACTUAL_DIR:-${RUN_ROOT}/actual}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-30000}"
 TP_SIZE="${TP_SIZE:-1}"
+EP_SIZE="${EP_SIZE:-1}"
+DP_SIZE="${DP_SIZE:-1}"
 NUM_LAYERS="${NUM_LAYERS:-1}"
 MAX_POSITION_EMBEDDINGS="${MAX_POSITION_EMBEDDINGS:-2048}"
 MODEL_CACHE_ROOT="${MODEL_CACHE_ROOT:-${ALIGN_RUNTIME_ROOT}/model_cache}"
@@ -38,6 +40,19 @@ GENERATE_OUTPUT_LEN="${GENERATE_OUTPUT_LEN:-${RANDOM_OUTPUT_LEN}}"
 GENERATE_SHARED_PREFIX_LEN="${GENERATE_SHARED_PREFIX_LEN:-${PREFIX_LEN:-0}}"
 GENERATE_TOKEN_BASE="${GENERATE_TOKEN_BASE:-1000}"
 GENERATE_REQUEST_ID_PREFIX="${GENERATE_REQUEST_ID_PREFIX:-generate_batch}"
+CANONICAL_WORKLOAD_PATH="${CANONICAL_WORKLOAD_PATH:-}"
+GSP_ORDER_POLICY="${GSP_ORDER_POLICY:-legacy}"
+GSP_NUM_GROUPS="${GSP_NUM_GROUPS:-1}"
+GSP_PROMPTS_PER_GROUP="${GSP_PROMPTS_PER_GROUP:-${GENERATE_BATCH_SIZE}}"
+GSP_CONTENT_SEED="${GSP_CONTENT_SEED:-11}"
+GSP_ORDER_SEED="${GSP_ORDER_SEED:-11}"
+GSP_ARRIVAL_SEED="${GSP_ARRIVAL_SEED:-11}"
+GSP_VOCAB_SIZE="${GSP_VOCAB_SIZE:-32000}"
+GSP_SESSION_PREFIX_PREWARM="${GSP_SESSION_PREFIX_PREWARM:-0}"
+GSP_SESSION_PREFIX_WARMUP_RID_PREFIX="${GSP_SESSION_PREFIX_WARMUP_RID_PREFIX:-session_prefix_warmup}"
+SGLANG_RANDOM_SEED="${SGLANG_RANDOM_SEED:-1}"
+WORKLOAD_TEXT_VALIDATION="${WORKLOAD_TEXT_VALIDATION:-1}"
+WORKLOAD_EXPECTED_SHAPE_SHA256="${WORKLOAD_EXPECTED_SHAPE_SHA256:-}"
 LOAD_FORMAT="${LOAD_FORMAT:-dummy}"
 MEM_FRACTION_STATIC="${MEM_FRACTION_STATIC:-0.70}"
 MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-1024}"
@@ -72,9 +87,17 @@ DISABLE_CUDA_GRAPH="${DISABLE_CUDA_GRAPH:-1}"
 CUDA_GRAPH_MAX_BS="${CUDA_GRAPH_MAX_BS:-64}"
 REAL_CUDA_VISIBLE_DEVICES="${REAL_CUDA_VISIBLE_DEVICES:-4}"
 CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-${REAL_CUDA_VISIBLE_DEVICES}}"
+SGLANG_NUMA_NODES="${SGLANG_NUMA_NODES:-}"
 SGLANG_ENABLE_JIT_DEEPGEMM="${SGLANG_ENABLE_JIT_DEEPGEMM:-0}"
 SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM="${SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM:-0}"
+SGLANG_MOE_A2A_BACKEND="${SGLANG_MOE_A2A_BACKEND:-none}"
+SGLANG_MOE_RUNNER_BACKEND="${SGLANG_MOE_RUNNER_BACKEND:-auto}"
 FORCE_PREPARE_MODEL="${FORCE_PREPARE_MODEL:-0}"
+
+if [[ "${GSP_SESSION_PREFIX_PREWARM}" == "1" && -z "${CANONICAL_WORKLOAD_PATH}" ]]; then
+  echo "GSP_SESSION_PREFIX_PREWARM=1 requires CANONICAL_WORKLOAD_PATH" >&2
+  exit 1
+fi
 
 
 case "${ACTUAL_SGLANG_CUDA_TIMING_MODE}" in
@@ -105,6 +128,29 @@ model_ready() {
     && [[ -f "${MODEL_DIR}/tokenizer.json" ]] \
     && [[ -f "${MODEL_DIR}/tokenizer_config.json" ]] \
     && [[ -f "${MODEL_DIR}/modeling_deepseek.py" ]]
+}
+
+validate_stream_text_output() {
+  if [[ "${WORKLOAD_TEXT_VALIDATION}" != "1" \
+        || ( "${WORKLOAD_MODE}" != "bench" && "${WORKLOAD_MODE}" != "bench_serving" ) \
+        || "${ACTUAL_SGLANG_STREAM}" != "1" ]]; then
+    return 0
+  fi
+  local content_parameter="GENERATE_TOKEN_BASE"
+  local content_value="${GENERATE_TOKEN_BASE}"
+  if [[ -n "${CANONICAL_WORKLOAD_PATH}" ]]; then
+    content_parameter="GSP_CONTENT_SEED"
+    content_value="${GSP_CONTENT_SEED}"
+  fi
+  "${PYTHON}" "${SCRIPT_DIR}/validate_stream_text_output.py" \
+    --metrics-path "${ACTUAL_DIR}/client_metrics.jsonl" \
+    --dataset-path "${BENCH_DATASET_PATH}" \
+    --output-path "${ACTUAL_DIR}/workload_text_guard.json" \
+    --expected-request-count "${NUM_PROMPTS}" \
+    --expected-shape-sha256 "${WORKLOAD_EXPECTED_SHAPE_SHA256}" \
+    --phase actual \
+    --content-parameter "${content_parameter}" \
+    --content-value "${content_value}"
 }
 
 write_bench_serving_dataset() {
@@ -193,6 +239,36 @@ with out_path.open("w", encoding="utf-8") as f:
 PY
 }
 
+materialize_canonical_workload() {
+  if [[ -z "${CANONICAL_WORKLOAD_PATH}" ]]; then
+    return
+  fi
+  local rid_prefix="${GENERATE_REQUEST_ID_PREFIX}"
+  if [[ "${WORKLOAD_MODE}" == "bench" || "${WORKLOAD_MODE}" == "bench_serving" ]]; then
+    rid_prefix="${BENCH_REQUEST_ID_PREFIX}"
+  fi
+  local gsp_args=(
+    --workload-path "${CANONICAL_WORKLOAD_PATH}" \
+    --order-policy "${GSP_ORDER_POLICY}" \
+    --num-groups "${GSP_NUM_GROUPS}" \
+    --prompts-per-group "${GSP_PROMPTS_PER_GROUP}" \
+    --num-prompts "${NUM_PROMPTS}" \
+    --content-seed "${GSP_CONTENT_SEED}" \
+    --order-seed "${GSP_ORDER_SEED}" \
+    --arrival-seed "${GSP_ARRIVAL_SEED}" \
+    --request-rate "${REQUEST_RATE}" \
+    --input-length "${GENERATE_INPUT_LEN}" \
+    --output-length "${GENERATE_OUTPUT_LEN}" \
+    --shared-prefix-length "${GENERATE_SHARED_PREFIX_LEN}" \
+    --vocab-size "${GSP_VOCAB_SIZE}" \
+    --rid-prefix "${rid_prefix}"
+  )
+  if [[ "${GSP_SESSION_PREFIX_PREWARM}" == "1" ]]; then
+    gsp_args+=(--session-prefix-prewarm)
+  fi
+  "${PYTHON}" "${SCRIPT_DIR}/gsp_workload.py" "${gsp_args[@]}"
+}
+
 mkdir -p "${ACTUAL_DIR}"
 mkdir -p "${CACHE_ROOT}"
 rm -f \
@@ -201,7 +277,10 @@ rm -f \
   "${ACTUAL_DIR}/events.jsonl" \
   "${ACTUAL_DIR}/raw_events.jsonl" \
   "${ACTUAL_DIR}/requests.jsonl" \
-  "${ACTUAL_DIR}/summary.json"
+  "${ACTUAL_DIR}/summary.json" \
+  "${ACTUAL_DIR}/workload_text_guard.json"
+
+materialize_canonical_workload
 
 export PYTHONPATH="${SCRIPT_DIR}:${COMPARE_PACKAGE_ROOT}:${HISIM_ROOT}/src:${SGLANG_ROOT}/python:${PYTHONPATH:-}"
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${CACHE_ROOT}/xdg}"
@@ -218,6 +297,7 @@ export SGLANG_HISIM_TRACE_SOURCE="sglang_actual"
 export SGLANG_HISIM_TRACE_BUFFER_SIZE="${HISIM_TRACE_BUFFER_SIZE}"
 export SGLANG_HISIM_TRACE_SYNC_CUDA="${HISIM_SGLANG_CMP_SYNC_CUDA}"
 export SGLANG_HISIM_TRACE_CUDA_TIMING="${ACTUAL_SGLANG_CUDA_TIMING}"
+export SGLANG_HISIM_TRACE_PRIMARY_RANK_ONLY="${SGLANG_HISIM_TRACE_PRIMARY_RANK_ONLY:-1}"
 export SGLANG_HISIM_TRACE_WARMUP_INDEX_PUT="${HISIM_TRACE_WARMUP_INDEX_PUT}"
 export SGLANG_HISIM_TRACE_WARMUP_PREFILL_WRITE="${HISIM_TRACE_WARMUP_PREFILL_WRITE}"
 export SGLANG_HISIM_TRACE_MICRO="${SGLANG_HISIM_TRACE_MICRO:-${HISIM_TRACE_MICRO_EVENTS}}"
@@ -240,6 +320,9 @@ append_ignore_rid_prefix() {
   esac
 }
 append_ignore_rid_prefix "${ACTUAL_SGLANG_WARMUP_RID_PREFIX}"
+if [[ "${GSP_SESSION_PREFIX_PREWARM}" == "1" ]]; then
+  append_ignore_rid_prefix "${GSP_SESSION_PREFIX_WARMUP_RID_PREFIX}"
+fi
 append_ignore_rid_prefix "HEALTH_CHECK"
 if [[ "${ACTUAL_SGLANG_TORCH_PROFILE}" == "1" ]]; then
   append_ignore_rid_prefix "${ACTUAL_SGLANG_PROFILE_RID_PREFIX}"
@@ -265,6 +348,21 @@ export CUDA_VISIBLE_DEVICES
 export SGLANG_ENABLE_JIT_DEEPGEMM
 export SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM
 export TP_SIZE
+export EP_SIZE
+export DP_SIZE
+export CANONICAL_WORKLOAD_PATH
+export GSP_ORDER_POLICY
+export GSP_NUM_GROUPS
+export GSP_PROMPTS_PER_GROUP
+export GSP_CONTENT_SEED
+export GSP_ORDER_SEED
+export GSP_ARRIVAL_SEED
+export GSP_SESSION_PREFIX_PREWARM
+export GSP_SESSION_PREFIX_WARMUP_RID_PREFIX
+export SGLANG_MOE_A2A_BACKEND
+export SGLANG_MOE_RUNNER_BACKEND
+export SGLANG_ATTENTION_BACKEND
+export SGLANG_KV_CACHE_DTYPE
 export PYTHONDONTWRITEBYTECODE="${PYTHONDONTWRITEBYTECODE:-1}"
 
 "${PYTHON}" - "${ACTUAL_DIR}" <<'PY'
@@ -276,6 +374,12 @@ from pathlib import Path
 
 out_dir = Path(sys.argv[1])
 out_dir.mkdir(parents=True, exist_ok=True)
+workload_path = os.environ.get("CANONICAL_WORKLOAD_PATH", "").strip()
+workload_manifest = {}
+if workload_path:
+    manifest_path = Path(workload_path).with_suffix(".manifest.json")
+    with manifest_path.open("r", encoding="utf-8") as stream:
+        workload_manifest = json.load(stream)
 row = {
     "schema_version": "hisim_sglang_compare.v1",
     "source": "sglang_actual",
@@ -285,8 +389,14 @@ row = {
     "disable_overlap_schedule": os.environ.get("DISABLE_OVERLAP_SCHEDULE", "0") == "1",
     "disable_cuda_graph": os.environ.get("DISABLE_CUDA_GRAPH", "1") == "1",
     "cuda_graph_max_bs": int(os.environ.get("CUDA_GRAPH_MAX_BS", "64")),
+    "pytorch_cuda_alloc_conf": os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""),
     "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
     "real_cuda_visible_devices_default": os.environ.get("REAL_CUDA_VISIBLE_DEVICES", ""),
+    "tp_size": int(os.environ.get("TP_SIZE", "1")),
+    "ep_size": int(os.environ.get("EP_SIZE", "1")),
+    "dp_size": int(os.environ.get("DP_SIZE", "1")),
+    "sglang_moe_a2a_backend": os.environ.get("SGLANG_MOE_A2A_BACKEND", "none"),
+    "sglang_moe_runner_backend": os.environ.get("SGLANG_MOE_RUNNER_BACKEND", "auto"),
     "sglang_enable_jit_deepgemm": os.environ.get("SGLANG_ENABLE_JIT_DEEPGEMM", ""),
     "sglang_batch_invariant_ops_enable_mm_deepgemm": os.environ.get("SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM", ""),
     "sglang_ep_dispatch_algorithm": os.environ.get("SGLANG_EP_DISPATCH_ALGORITHM", "fake"),
@@ -296,6 +406,7 @@ row = {
     "actual_sglang_cuda_timing_enabled": os.environ.get("ACTUAL_SGLANG_CUDA_TIMING", "0") == "1",
     "actual_sglang_stream": os.environ.get("ACTUAL_SGLANG_STREAM", "1") == "1",
     "sglang_hisim_trace_cuda_timing": os.environ.get("SGLANG_HISIM_TRACE_CUDA_TIMING", ""),
+    "sglang_hisim_trace_primary_rank_only": os.environ.get("SGLANG_HISIM_TRACE_PRIMARY_RANK_ONLY", "1") == "1",
     "trace_mode": "internal",
     "trace_backend": "sglang_hisim_trace_sink",
     "actual_warmup_request_count": int(os.environ.get("ACTUAL_SGLANG_WARMUP_REQUESTS", "0") or 0),
@@ -307,6 +418,26 @@ row = {
     "actual_torch_profile_prefix": os.environ.get("ACTUAL_SGLANG_TORCH_PROFILE_PREFIX", ""),
     "actual_profile_rid_prefix": os.environ.get("ACTUAL_SGLANG_PROFILE_RID_PREFIX", ""),
     "trace_ignore_rid_prefixes": os.environ.get("SGLANG_HISIM_TRACE_IGNORE_RID_PREFIXES", ""),
+    "attention_backend": os.environ.get("SGLANG_ATTENTION_BACKEND", ""),
+    "kv_cache_dtype": os.environ.get("SGLANG_KV_CACHE_DTYPE", ""),
+    "sglang_random_seed": int(os.environ.get("SGLANG_RANDOM_SEED", "1")),
+    "canonical_workload_path": workload_path or None,
+    "workload_sha256": workload_manifest.get("workload_sha256"),
+    "workload_content_sha256": workload_manifest.get("content_sha256"),
+    "workload_arrival_base_sha256": workload_manifest.get("arrival_base_sha256"),
+    "gsp_order_policy": workload_manifest.get("order_policy"),
+    "gsp_num_groups": workload_manifest.get("num_groups"),
+    "gsp_prompts_per_group": workload_manifest.get("prompts_per_group"),
+    "gsp_content_seed": workload_manifest.get("content_seed"),
+    "gsp_order_seed": workload_manifest.get("order_seed"),
+    "gsp_arrival_seed": workload_manifest.get("arrival_seed"),
+    "gsp_session_prefix_prewarm": bool(
+        workload_manifest.get("session_prefix_prewarm", False)
+    ),
+    "gsp_session_prefix_warmup_request_count": int(
+        workload_manifest.get("session_prefix_warmup_request_count", 0) or 0
+    ),
+    "generate_token_base": int(os.environ.get("GENERATE_TOKEN_BASE", "1000")),
 }
 with (out_dir / "events.jsonl").open("a", encoding="utf-8") as f:
     f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
@@ -336,7 +467,10 @@ CLIENT_STDERR="${ACTUAL_DIR}/client.stderr.log"
 echo "Launching SGLang server with internal HiSim trace sink"
 echo "Actual collect overlap: DISABLE_OVERLAP_SCHEDULE=${DISABLE_OVERLAP_SCHEDULE}, HISIM_SGLANG_CMP_SYNC_CUDA=${HISIM_SGLANG_CMP_SYNC_CUDA}, DISABLE_CUDA_GRAPH=${DISABLE_CUDA_GRAPH}, CUDA_GRAPH_MAX_BS=${CUDA_GRAPH_MAX_BS}"
 echo "Actual collect device: CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
+echo "Actual collect NUMA nodes: SGLANG_NUMA_NODES=${SGLANG_NUMA_NODES:-disabled}"
+echo "Actual collect topology: TP_SIZE=${TP_SIZE}, EP_SIZE=${EP_SIZE}, DP_SIZE=${DP_SIZE}, MOE_A2A=${SGLANG_MOE_A2A_BACKEND}, MOE_RUNNER=${SGLANG_MOE_RUNNER_BACKEND}"
 echo "Actual collect DeepGEMM: SGLANG_ENABLE_JIT_DEEPGEMM=${SGLANG_ENABLE_JIT_DEEPGEMM}, SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM=${SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM}"
+echo "Actual collect deterministic seed: SGLANG_RANDOM_SEED=${SGLANG_RANDOM_SEED}"
 echo "Actual CUDA timing mode: ACTUAL_SGLANG_CUDA_TIMING_MODE=${ACTUAL_SGLANG_CUDA_TIMING_MODE}, SGLANG_HISIM_TRACE_CUDA_TIMING=${SGLANG_HISIM_TRACE_CUDA_TIMING}"
 echo "Actual collect warmup requests: ACTUAL_SGLANG_WARMUP_REQUESTS=${ACTUAL_SGLANG_WARMUP_REQUESTS}"
 echo "Actual collect flush after warmup: ACTUAL_SGLANG_FLUSH_CACHE_AFTER_WARMUP=${ACTUAL_SGLANG_FLUSH_CACHE_AFTER_WARMUP}"
@@ -346,18 +480,42 @@ echo "Actual collect expert recorder: EXPERT_DISTRIBUTION_RECORDER_MODE=${EXPERT
 echo "Actual collect shared experts fusion: DISABLE_SHARED_EXPERTS_FUSION=${DISABLE_SHARED_EXPERTS_FUSION}"
 echo "Actual torch profiler probe: ACTUAL_SGLANG_TORCH_PROFILE=${ACTUAL_SGLANG_TORCH_PROFILE}, dir=${ACTUAL_SGLANG_TORCH_PROFILE_DIR}"
 echo "Actual trace ignored rid prefixes: SGLANG_HISIM_TRACE_IGNORE_RID_PREFIXES=${SGLANG_HISIM_TRACE_IGNORE_RID_PREFIXES}"
+echo "Actual trace writer policy: SGLANG_HISIM_TRACE_PRIMARY_RANK_ONLY=${SGLANG_HISIM_TRACE_PRIMARY_RANK_ONLY}"
 SERVER_ARGS=(
   --model-path "${MODEL_DIR}"
   --host "${HOST}"
   --port "${PORT}"
   --tp-size "${TP_SIZE}"
+  --ep-size "${EP_SIZE}"
+  --dp-size "${DP_SIZE}"
+  --moe-a2a-backend "${SGLANG_MOE_A2A_BACKEND}"
+  --moe-runner-backend "${SGLANG_MOE_RUNNER_BACKEND}"
   --load-format "${LOAD_FORMAT}"
   --trust-remote-code
   --skip-server-warmup
   --mem-fraction-static "${MEM_FRACTION_STATIC}"
   --max-total-tokens "${MAX_TOTAL_TOKENS}"
   --chunked-prefill-size "${CHUNKED_PREFILL_SIZE}"
+  --random-seed "${SGLANG_RANDOM_SEED}"
 )
+
+if [[ -n "${SGLANG_NUMA_NODES}" ]]; then
+  read -r -a sglang_numa_node_args <<<"${SGLANG_NUMA_NODES}"
+  expected_numa_node_count=$((TP_SIZE * DP_SIZE))
+  if (( ${#sglang_numa_node_args[@]} != expected_numa_node_count )); then
+    echo "SGLANG_NUMA_NODES must contain ${expected_numa_node_count} entries for TP_SIZE=${TP_SIZE}, DP_SIZE=${DP_SIZE}; got ${#sglang_numa_node_args[@]}" >&2
+    exit 1
+  fi
+  SERVER_ARGS+=(--numa-node "${sglang_numa_node_args[@]}")
+fi
+
+if [[ -n "${SGLANG_ATTENTION_BACKEND:-}" ]]; then
+  SERVER_ARGS+=(--attention-backend "${SGLANG_ATTENTION_BACKEND}")
+fi
+
+if [[ -n "${SGLANG_KV_CACHE_DTYPE:-}" ]]; then
+  SERVER_ARGS+=(--kv-cache-dtype "${SGLANG_KV_CACHE_DTYPE}")
+fi
 
 if [[ "${DISABLE_OVERLAP_SCHEDULE}" == "1" ]]; then
   SERVER_ARGS+=(--disable-overlap-schedule)
@@ -399,22 +557,61 @@ SERVER_ARGS+=(
   --hisim-trace-source "sglang_actual"
   --hisim-trace-buffer-size "${HISIM_TRACE_BUFFER_SIZE}"
 )
+if [[ "${SGLANG_HISIM_TRACE_PRIMARY_RANK_ONLY}" == "0" ]]; then
+  SERVER_ARGS+=(--no-hisim-trace-primary-rank-only)
+else
+  SERVER_ARGS+=(--hisim-trace-primary-rank-only)
+fi
 if [[ "${HISIM_SGLANG_CMP_SYNC_CUDA}" == "0" ]]; then
   SERVER_ARGS+=(--no-hisim-trace-sync-cuda)
 else
   SERVER_ARGS+=(--hisim-trace-sync-cuda)
 fi
 
-"${PYTHON}" "${SCRIPT_DIR}/sglang_launch_collect.py" \
+if ! command -v setsid >/dev/null 2>&1; then
+  echo "setsid is required to isolate and clean up the SGLang server process group." >&2
+  exit 1
+fi
+
+setsid "${PYTHON}" "${SCRIPT_DIR}/sglang_launch_collect.py" \
   "${SERVER_ARGS[@]}" \
   >"${SERVER_LOG}" 2>&1 &
 SERVER_PID=$!
+SERVER_PGID="${SERVER_PID}"
+
+server_group_has_live_processes() {
+  ps -eo pgid=,stat= | awk -v pgid="${SERVER_PGID}" \
+    '$1 == pgid && $2 !~ /^Z/ { found = 1 } END { exit(found ? 0 : 1) }'
+}
 
 cleanup() {
-  if kill -0 "${SERVER_PID}" >/dev/null 2>&1; then
-    kill "${SERVER_PID}" >/dev/null 2>&1 || true
-    wait "${SERVER_PID}" >/dev/null 2>&1 || true
+  local cleanup_status=0
+  local _
+  trap - EXIT
+  if server_group_has_live_processes; then
+    kill -TERM -- "-${SERVER_PGID}" >/dev/null 2>&1 || true
+    for _ in $(seq 1 30); do
+      if ! server_group_has_live_processes; then
+        break
+      fi
+      sleep 0.5
+    done
   fi
+  if server_group_has_live_processes; then
+    kill -KILL -- "-${SERVER_PGID}" >/dev/null 2>&1 || true
+    for _ in $(seq 1 20); do
+      if ! server_group_has_live_processes; then
+        break
+      fi
+      sleep 0.25
+    done
+  fi
+  wait "${SERVER_PID}" >/dev/null 2>&1 || true
+  if server_group_has_live_processes; then
+    echo "SGLang server process group ${SERVER_PGID} did not exit cleanly." >&2
+    cleanup_status=1
+  fi
+  return "${cleanup_status}"
 }
 trap cleanup EXIT
 
@@ -449,13 +646,24 @@ if [[ "${SERVER_READY}" != "1" ]]; then
   exit 1
 fi
 
+# Persist the resolved SGLang server arguments for later HiSim+AIC replay.
+# Manual replay options may override these values, but keeping the actual
+# record lets standalone replay reproduce the measured backend by default.
+curl -fsS --connect-timeout 2 --max-time 10 \
+  "http://${HOST}:${PORT}/server_info" \
+  -o "${ACTUAL_DIR}/server_info.json" || true
+
 case "${WORKLOAD_MODE}" in
   bench|bench_serving)
     echo "Running bench_serving normal workload"
-    write_bench_serving_dataset
+    if [[ -z "${CANONICAL_WORKLOAD_PATH}" ]]; then
+      write_bench_serving_dataset
+    fi
     ACTUAL_BENCH_ARGS=(
       -m hisim.simulation.bench_serving
       --bench-mode normal
+      --simulation-ingress-envelope-mode off
+      --simulation-ingress-envelope-ms 0
       --backend sglang
       --host "${HOST}"
       --port "${PORT}"
@@ -475,6 +683,13 @@ case "${WORKLOAD_MODE}" in
     )
     if [[ "${ACTUAL_SGLANG_FLUSH_CACHE_AFTER_WARMUP}" == "1" ]]; then
       ACTUAL_BENCH_ARGS+=(--flush-cache)
+    fi
+    if [[ "${GSP_SESSION_PREFIX_PREWARM}" == "1" ]]; then
+      ACTUAL_BENCH_ARGS+=(
+        --session-prefix-prewarm
+        --session-prefix-prewarm-workload-path "${CANONICAL_WORKLOAD_PATH}"
+        --session-prefix-warmup-rid-prefix "${GSP_SESSION_PREFIX_WARMUP_RID_PREFIX}"
+      )
     fi
     if [[ "${ACTUAL_SGLANG_STREAM}" != "1" ]]; then
       ACTUAL_BENCH_ARGS+=(--disable-stream)
@@ -504,6 +719,9 @@ case "${WORKLOAD_MODE}" in
       --warmup-rid-prefix "${ACTUAL_SGLANG_WARMUP_RID_PREFIX}"
       --timeout "${CLIENT_TIMEOUT}"
     )
+    if [[ -n "${CANONICAL_WORKLOAD_PATH}" ]]; then
+      ACTUAL_CLIENT_ARGS+=(--workload-path "${CANONICAL_WORKLOAD_PATH}")
+    fi
     if [[ "${ACTUAL_SGLANG_FLUSH_CACHE_AFTER_WARMUP}" == "1" ]]; then
       ACTUAL_CLIENT_ARGS+=(--flush-cache-after-warmup)
     else
@@ -579,6 +797,11 @@ esac
 echo "Flushing HiSim trace collector"
 curl -fsS "http://${HOST}:${PORT}/flush_hisim_trace" >/dev/null || true
 sleep 2
+
+# Wait for every TP/EP worker rank to leave before replay or the next point.
+cleanup
+
+validate_stream_text_output
 
 echo "RUN_ROOT=${RUN_ROOT}"
 echo "Actual trace directory: ${ACTUAL_DIR}"

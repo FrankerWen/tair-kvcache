@@ -14,9 +14,11 @@ python3 -m sglang.bench_serving --backend sglang --dataset-name random --num-pro
 import argparse
 import asyncio
 import importlib.util
+import importlib.metadata
 import io
 import json
 import os
+import platform
 import pickle
 import random
 import resource
@@ -49,6 +51,8 @@ from transformers import (
     PreTrainedTokenizerBase,
     PreTrainedTokenizerFast,
 )
+
+from hisim.dataset.hisim_collection import infer_shared_prefix_metadata
 
 ASSISTANT_SUFFIX = "Assistant:"
 
@@ -107,6 +111,15 @@ class RequestFuncOutput:
     output_len: int = 0
     start_time: float = 0.0
     start_time_unix: float = 0.0
+    first_stream_completion_tokens: Optional[int] = None
+    first_stream_text: Optional[str] = None
+    stream_contains_replacement: bool = False
+    first_token_contains_replacement: bool = False
+    post_first_token_contains_replacement: bool = False
+    unclassified_stream_replacement: bool = False
+    stream_frame_count: int = 0
+    stream_token_frame_count: int = 0
+    last_stream_completion_tokens: int = 0
 
     @staticmethod
     def init_new(request_func_input: RequestFuncInput):
@@ -122,6 +135,132 @@ def remove_prefix(text: str, prefix: str) -> str:
 
 def remove_suffix(text: str, suffix: str) -> str:
     return text[: -len(suffix)] if text.endswith(suffix) else text
+
+
+def observe_sglang_stream_frame(
+    output: RequestFuncOutput, data: Dict[str, Any]
+) -> Tuple[str, Optional[int]]:
+    """Record token-progress text before TTFT drops empty stream frames."""
+    frame_text = data.get("text", "")
+    if not isinstance(frame_text, str):
+        frame_text = str(frame_text or "")
+    output.stream_frame_count += 1
+    contains_replacement = "\ufffd" in frame_text
+    if contains_replacement:
+        output.stream_contains_replacement = True
+
+    completion_tokens = None
+    raw_completion_tokens = (data.get("meta_info") or {}).get("completion_tokens")
+    if raw_completion_tokens is not None:
+        try:
+            completion_tokens = int(raw_completion_tokens)
+        except (TypeError, ValueError):
+            completion_tokens = None
+
+    token_progressed = (
+        completion_tokens is not None
+        and completion_tokens > output.last_stream_completion_tokens
+    )
+    if token_progressed:
+        output.stream_token_frame_count += 1
+        if output.first_stream_completion_tokens is None:
+            output.first_stream_completion_tokens = completion_tokens
+            output.first_stream_text = frame_text
+            if contains_replacement:
+                output.first_token_contains_replacement = True
+        elif contains_replacement:
+            output.post_first_token_contains_replacement = True
+        output.last_stream_completion_tokens = completion_tokens
+    elif contains_replacement:
+        if output.first_stream_completion_tokens is None:
+            output.unclassified_stream_replacement = True
+        else:
+            output.post_first_token_contains_replacement = True
+    return frame_text, completion_tokens
+
+
+def build_stream_text_validation(
+    outputs: List[RequestFuncOutput], *, applicable: bool
+) -> Dict[str, Any]:
+    """Summarize whether client TTFT starts at printable token-one text."""
+    if not applicable:
+        return {
+            "schema": "hisim_stream_text_validation.v2",
+            "applicable": False,
+            "passed": True,
+            "request_count": len(outputs),
+        }
+
+    failed_request_rids = []
+    first_token_not_observed_rids = []
+    first_token_payload_empty_rids = []
+    replacement_char_rids = []
+    first_token_replacement_char_rids = []
+    post_first_token_replacement_char_rids = []
+    unclassified_replacement_char_rids = []
+    for index, output in enumerate(outputs):
+        rid = output.rid or f"request_{index}"
+        if not output.success:
+            failed_request_rids.append(rid)
+            continue
+        if output.first_stream_completion_tokens != 1:
+            first_token_not_observed_rids.append(rid)
+        if output.first_stream_completion_tokens is not None and not (
+            output.first_stream_text or ""
+        ):
+            first_token_payload_empty_rids.append(rid)
+        if output.stream_contains_replacement:
+            replacement_char_rids.append(rid)
+        if output.first_token_contains_replacement:
+            first_token_replacement_char_rids.append(rid)
+        if output.post_first_token_contains_replacement:
+            post_first_token_replacement_char_rids.append(rid)
+        if output.unclassified_stream_replacement:
+            unclassified_replacement_char_rids.append(rid)
+
+    invalid_rids = sorted(
+        set(
+            failed_request_rids
+            + first_token_not_observed_rids
+            + first_token_payload_empty_rids
+            + first_token_replacement_char_rids
+            + unclassified_replacement_char_rids
+        )
+    )
+    warning_rids = sorted(set(post_first_token_replacement_char_rids))
+    return {
+        "schema": "hisim_stream_text_validation.v2",
+        "applicable": True,
+        "passed": not invalid_rids,
+        "request_count": len(outputs),
+        "successful_request_count": sum(output.success for output in outputs),
+        "failed_request_count": len(failed_request_rids),
+        "failed_request_rids": failed_request_rids,
+        "first_token_not_observed_count": len(first_token_not_observed_rids),
+        "first_token_not_observed_rids": first_token_not_observed_rids,
+        "first_token_payload_empty_count": len(first_token_payload_empty_rids),
+        "first_token_payload_empty_rids": first_token_payload_empty_rids,
+        "replacement_char_request_count": len(replacement_char_rids),
+        "replacement_char_rids": replacement_char_rids,
+        "first_token_replacement_char_request_count": len(
+            first_token_replacement_char_rids
+        ),
+        "first_token_replacement_char_rids": first_token_replacement_char_rids,
+        "post_first_token_replacement_char_request_count": len(
+            post_first_token_replacement_char_rids
+        ),
+        "post_first_token_replacement_char_rids": (
+            post_first_token_replacement_char_rids
+        ),
+        "unclassified_replacement_char_request_count": len(
+            unclassified_replacement_char_rids
+        ),
+        "unclassified_replacement_char_rids": unclassified_replacement_char_rids,
+        "invalid_request_count": len(invalid_rids),
+        "invalid_rids": invalid_rids,
+        "warning_request_count": len(warning_rids),
+        "warning_rids": warning_rids,
+    }
 
 
 def get_auth_headers() -> Dict[str, str]:
@@ -619,14 +758,21 @@ async def async_request_sglang_generate(
                             pass
                         else:
                             data = json.loads(chunk)
+                            frame_text, frame_completion_tokens = (
+                                observe_sglang_stream_frame(output, data)
+                            )
 
                             # NOTE: Some completion API might have a last
                             # usage summary response without a token so we
                             # want to check a token was generated
-                            if "text" in data and data["text"]:
+                            if "text" in data and frame_text:
                                 timestamp = time.perf_counter()
-                                generated_text = data["text"]
-                                output_len = data["meta_info"]["completion_tokens"]
+                                generated_text = frame_text
+                                output_len = (
+                                    frame_completion_tokens
+                                    if frame_completion_tokens is not None
+                                    else data["meta_info"]["completion_tokens"]
+                                )
 
                                 # First token
                                 if ttft == 0.0:
@@ -697,6 +843,170 @@ async def async_request_profile(api_url: str) -> RequestFuncOutput:
             output.error = "".join(traceback.format_exception(*exc_info))
 
     return output
+
+
+def _ingress_profile_fingerprint(
+    *, backend: str, api_url: str, input_lengths: list[int], request_rate: float
+) -> str:
+    """Identify a machine-local frontend profile without including the port."""
+    try:
+        sglang_version = importlib.metadata.version("sglang")
+    except importlib.metadata.PackageNotFoundError:
+        sglang_version = "unknown"
+    payload = {
+        "backend": backend,
+        "host": api_url.split("://", 1)[-1].split(":", 1)[0],
+        "input_lengths": sorted(set(int(x) for x in input_lengths)),
+        "request_rate": "inf"
+        if request_rate == float("inf")
+        else round(float(request_rate), 3),
+        "python": platform.python_version(),
+        "machine": platform.machine(),
+        "processor": platform.processor(),
+        "node": platform.node(),
+        "sglang": sglang_version,
+    }
+    import hashlib
+
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:24]
+
+
+def _ingress_profile_path(args: argparse.Namespace, fingerprint: str) -> Path:
+    root = Path(
+        os.path.expanduser(
+            args.simulation_ingress_profile_dir or "~/.cache/hisim/ingress_profiles/v1"
+        )
+    )
+    return root / f"{fingerprint}.json"
+
+
+async def _probe_simulation_ingress(
+    *, args: argparse.Namespace, api_url: str, input_requests: list["DatasetRow"]
+) -> tuple[float, dict]:
+    """Measure client->request_received_ts using a few non-workload requests."""
+    candidates = sorted({max(1, int(row.prompt_len)) for row in input_requests})
+    if len(candidates) > args.simulation_ingress_probe_sizes:
+        indexes = np.linspace(
+            0, len(candidates) - 1, args.simulation_ingress_probe_sizes, dtype=int
+        )
+        candidates = [candidates[i] for i in sorted(set(indexes))]
+    rows_by_len = {}
+    for row in input_requests:
+        rows_by_len.setdefault(max(1, int(row.prompt_len)), row)
+    samples = []
+    timeout = aiohttp.ClientTimeout(total=120)
+    for idx, input_len in enumerate(candidates):
+        row = rows_by_len[input_len]
+        # Discard one request per input length so first-request frontend/JIT
+        # effects cannot become the cached envelope value.
+        for repeat in range(-1, args.simulation_ingress_probe_repeats):
+            prompt = row.prompt
+            probe_simulation = dict(row.simulation or {})
+            # The simulation scheduler requires a virtual creation timestamp for
+            # every request. Probe requests are isolated and never reuse the
+            # formal workload arrival timeline.
+            probe_simulation.setdefault("created_time", 0.0)
+            probe_simulation["total_request"] = 1
+            payload = {
+                ("text" if isinstance(prompt, str) else "input_ids"): prompt,
+                "sampling_params": {
+                    "temperature": 0.0,
+                    "max_new_tokens": 1,
+                    "ignore_eos": not args.disable_ignore_eos,
+                    "custom_params": {"simulation": probe_simulation},
+                },
+                "stream": True,
+                "rid": f"{args.request_id_prefix}_ingress_probe_{idx}_{repeat + 1}",
+            }
+            start = time.time()
+            received = None
+            try:
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.post(
+                        api_url, json=payload, headers=get_auth_headers()
+                    ) as response:
+                        if response.status != 200:
+                            raise RuntimeError(
+                                f"HTTP {response.status}: {await response.text()}"
+                            )
+                        async for chunk_bytes in response.content:
+                            chunk = chunk_bytes.strip()
+                            if not chunk:
+                                continue
+                            if chunk.startswith(b"data: "):
+                                chunk = chunk[6:]
+                            if chunk == b"[DONE]":
+                                continue
+                            data = json.loads(chunk.decode("utf-8"))
+                            meta = data.get("meta_info") or {}
+                            if meta.get("request_received_ts") is not None:
+                                received = float(meta["request_received_ts"])
+                            if received is not None:
+                                break
+            except Exception as exc:
+                raise RuntimeError(
+                    f"simulation ingress probe failed for input_len={input_len}: {exc}"
+                ) from exc
+            if received is None:
+                raise RuntimeError(
+                    "simulation ingress probe response has no request_received_ts"
+                )
+            if repeat >= 0:
+                samples.append((received - start) * 1000.0)
+
+    value = float(np.mean(samples))
+    return value, {
+        "schema": "hisim_simulation_ingress_profile.v1",
+        "mode": "auto_probe",
+        "ingress_ms": value,
+        "samples_ms": samples,
+        "input_lengths": candidates,
+        "sample_count": len(samples),
+        "created_at_unix": time.time(),
+    }
+
+
+async def resolve_simulation_ingress_envelope(
+    *,
+    args: argparse.Namespace,
+    api_url: str,
+    input_requests: list["DatasetRow"],
+    request_rate: float,
+) -> tuple[float, dict | None]:
+    if args.simulation_ingress_envelope_mode != "auto":
+        return 0.0, None
+    input_lengths = [row.prompt_len for row in input_requests]
+    fingerprint = _ingress_profile_fingerprint(
+        backend=args.backend,
+        api_url=api_url,
+        input_lengths=input_lengths,
+        request_rate=request_rate,
+    )
+    path = _ingress_profile_path(args, fingerprint)
+    if path.exists():
+        try:
+            profile = json.loads(path.read_text(encoding="utf-8"))
+            print(f"Using cached simulation ingress profile: {path}")
+            return float(profile["ingress_ms"]), {
+                **profile,
+                "cache": "hit",
+                "profile_path": str(path),
+            }
+        except (OSError, ValueError, KeyError, JSONDecodeError) as exc:
+            print(f"Ignoring invalid ingress profile {path}: {exc}")
+    print("No cached simulation ingress profile; running automatic probe...")
+    value, profile = await _probe_simulation_ingress(
+        args=args, api_url=api_url, input_requests=input_requests
+    )
+    profile.update(
+        {"cache": "miss", "profile_path": str(path), "fingerprint": fingerprint}
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(profile, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    print(f"Saved simulation ingress profile: {path} ({value:.3f} ms)")
+    return value, profile
 
 
 def _build_profile_urls(
@@ -1024,6 +1334,142 @@ class DatasetRow:
             self.text_prompt_len = self.prompt_len
         if self.vision_prompt_len is None:
             self.vision_prompt_len = 0
+
+
+def build_session_prefix_prewarm_requests(
+    workload_path: str | Path,
+    *,
+    rid_prefix: str = "session_prefix_warmup",
+) -> List[DatasetRow]:
+    """Derive one prefix-only request per canonical GSP prefix group."""
+    if not rid_prefix or any(char.isspace() for char in rid_prefix):
+        raise ValueError("session prefix warmup rid prefix must be non-empty")
+
+    from hisim.align.gsp_workload import build_session_prefix_warmup_rows
+
+    warmup_rows = build_session_prefix_warmup_rows(workload_path)
+    prefix_metadata = infer_shared_prefix_metadata(warmup_rows)
+    total_request = len(warmup_rows)
+    requests_for_warmup: List[DatasetRow] = []
+    for index, (row, metadata) in enumerate(zip(warmup_rows, prefix_metadata)):
+        simulation = dict(metadata)
+        simulation.update({"created_time": 0.0, "total_request": total_request})
+        requests_for_warmup.append(
+            DatasetRow(
+                prompt=list(row["input_ids"]),
+                prompt_len=int(row["input_length"]),
+                output_len=int(row["output_length"]),
+                timestamp=0.0,
+                rid=f"{rid_prefix}_g{int(row['group_id']):04d}_{index:04d}",
+                simulation=simulation,
+            )
+        )
+    return requests_for_warmup
+
+
+async def execute_session_prefix_prewarm(
+    *,
+    request_func,
+    workload_path: str | Path,
+    rid_prefix: str,
+    api_url: str,
+    model_id: str,
+    lora_name: Optional[str],
+    extra_request_body: Dict[str, Any],
+    max_concurrency: Optional[int] = None,
+    require_stream_token_evidence: bool = False,
+) -> Dict[str, Any]:
+    """Populate the server cache before benchmark timing and return evidence."""
+    warmup_requests = build_session_prefix_prewarm_requests(
+        workload_path, rid_prefix=rid_prefix
+    )
+    if not warmup_requests:
+        raise ValueError(
+            "session prefix prewarm was requested but the canonical manifest disabled it"
+        )
+
+    start_time = time.perf_counter()
+    request_inputs = []
+    for request in warmup_requests:
+        request_func_input = RequestFuncInput(
+            model=model_id,
+            prompt=request.prompt,
+            api_url=api_url,
+            prompt_len=request.prompt_len,
+            output_len=request.output_len,
+            lora_name=lora_name,
+            image_data=request.image_data,
+            extra_request_body=extra_request_body,
+            timestamp=request.timestamp,
+            simulation=request.simulation,
+            rid=request.rid,
+        )
+        request_inputs.append(request_func_input)
+    if max_concurrency == 1:
+        outputs = []
+        for request_func_input in request_inputs:
+            outputs.append(
+                await request_func(request_func_input=request_func_input)
+            )
+    else:
+        # Offline simulation waits until all total_request warmups have arrived
+        # before scheduling, so its requests must remain concurrently submitted.
+        tasks = [
+            asyncio.create_task(request_func(request_func_input=request_func_input))
+            for request_func_input in request_inputs
+        ]
+        outputs = await asyncio.gather(*tasks)
+    duration_s = time.perf_counter() - start_time
+    failed = [
+        {"rid": output.rid, "error": output.error}
+        for output in outputs
+        if not output.success
+    ]
+    if failed:
+        raise RuntimeError(
+            "session prefix prewarm failed: "
+            + "; ".join(
+                f"{item['rid']}: {item['error']}" for item in failed[:5]
+            )
+        )
+    if require_stream_token_evidence:
+        incomplete = [
+            {
+                "rid": output.rid,
+                "completion_tokens": output.last_stream_completion_tokens,
+                "stream_frame_count": output.stream_frame_count,
+            }
+            for output in outputs
+            if int(output.last_stream_completion_tokens or 0) < 1
+        ]
+        if incomplete:
+            raise RuntimeError(
+                "session prefix prewarm returned no usable token: "
+                + "; ".join(
+                    f"{item['rid']}: completion_tokens="
+                    f"{item['completion_tokens']}, stream_frames="
+                    f"{item['stream_frame_count']}"
+                    for item in incomplete[:5]
+                )
+            )
+
+    return {
+        "schema": "hisim_session_prefix_prewarm.v1",
+        "enabled": True,
+        "workload_path": str(workload_path),
+        "request_count": len(warmup_requests),
+        "successful_request_count": len(outputs),
+        "duration_s": duration_s,
+        "dispatch_policy": "sequential" if max_concurrency == 1 else "concurrent",
+        "max_concurrency": max_concurrency,
+        "rid_prefix": rid_prefix,
+        "rids": [request.rid for request in warmup_requests],
+        "prefix_lengths": sorted(
+            {request.prompt_len for request in warmup_requests}
+        ),
+        "output_length": warmup_requests[0].output_len,
+        "excluded_from_benchmark_metrics": True,
+    }
 
 
 async def get_mooncake_request_over_time(
@@ -1750,6 +2196,7 @@ def sample_hisim_collection_requests(
         num_requests = len(raw_input_requests)
 
     input_requests = []
+    prefix_metadata = infer_shared_prefix_metadata(raw_input_requests[:num_requests])
     min_timestamp = float("inf")
     # (deprecated) created_time has been replaced with timestamp
     timestamp_field_name = (
@@ -1757,6 +2204,7 @@ def sample_hisim_collection_requests(
     )
     for idx in range(num_requests):
         item = raw_input_requests[idx]
+        simulation = prefix_metadata[idx]
         input_requests.append(
             DatasetRow(
                 prompt=item["input_ids"],
@@ -1764,6 +2212,7 @@ def sample_hisim_collection_requests(
                 output_len=item["output_length"],
                 timestamp=item[timestamp_field_name],
                 rid=item.get("rid"),
+                simulation=simulation,
             )
         )
         min_timestamp = min(min_timestamp, item[timestamp_field_name])
@@ -2028,6 +2477,51 @@ def load_simulation_metrics() -> BenchmarkMetrics | None:
     return BenchmarkMetrics(**kwargs)
 
 
+def apply_simulation_ingress_envelope(
+    metrics: BenchmarkMetrics, ingress_ms: float
+) -> tuple[BenchmarkMetrics, dict]:
+    """Add ingress to client-visible latency metrics without changing simulation."""
+    if not np.isfinite(ingress_ms) or ingress_ms < 0:
+        raise ValueError("simulation ingress envelope must be finite and non-negative")
+
+    ingress_ms = float(ingress_ms)
+    original_metrics = {
+        key: float(getattr(metrics, key))
+        for key in (
+            "mean_ttft_ms",
+            "median_ttft_ms",
+            "p99_ttft_ms",
+            "mean_e2e_latency_ms",
+            "median_e2e_latency_ms",
+            "p99_e2e_latency_ms",
+        )
+    }
+    projected = replace(
+        metrics,
+        mean_ttft_ms=metrics.mean_ttft_ms + ingress_ms,
+        median_ttft_ms=metrics.median_ttft_ms + ingress_ms,
+        p99_ttft_ms=metrics.p99_ttft_ms + ingress_ms,
+        mean_e2e_latency_ms=metrics.mean_e2e_latency_ms + ingress_ms,
+        median_e2e_latency_ms=metrics.median_e2e_latency_ms + ingress_ms,
+        p99_e2e_latency_ms=metrics.p99_e2e_latency_ms + ingress_ms,
+    )
+    metadata = {
+        "schema": "hisim_simulation_ingress_envelope.v1",
+        "mode": "postprocess_fixed_ms",
+        "ingress_ms": ingress_ms,
+        "scheduler_arrival_unchanged": True,
+        "adjusted_metrics": sorted(original_metrics),
+        "unchanged_metrics": [
+            "mean_tpot_ms",
+            "mean_itl_ms",
+            "input_throughput",
+            "request_throughput",
+        ],
+        "original_metrics": original_metrics,
+    }
+    return projected, metadata
+
+
 async def benchmark(
     backend: str,
     api_url: str,
@@ -2046,6 +2540,9 @@ async def benchmark(
     pd_separated: bool = False,
     flush_cache: bool = False,
     warmup_requests: int = 1,
+    session_prefix_prewarm: bool = False,
+    session_prefix_prewarm_workload_path: str = "",
+    session_prefix_warmup_rid_prefix: str = "session_prefix_warmup",
     use_trace_timestamps: bool = False,
     mooncake_slowdown_factor=1.0,
     mooncake_num_rounds=1,
@@ -2145,6 +2642,52 @@ async def benchmark(
         requests.post(base_url + "/flush_cache", headers=get_auth_headers())
 
     time.sleep(1.0)
+
+    simulation_ingress_profile = None
+    if (
+        args.bench_mode == "simulation"
+        and args.simulation_ingress_envelope_mode == "auto"
+        and args.simulation_ingress_envelope_ms == 0
+    ):
+        (
+            args.simulation_ingress_envelope_ms,
+            simulation_ingress_profile,
+        ) = await resolve_simulation_ingress_envelope(
+            args=args,
+            api_url=api_url,
+            input_requests=input_requests,
+            request_rate=request_rate,
+        )
+        if simulation_ingress_profile.get("cache") == "miss":
+            flush_response = requests.post(
+                base_url + "/flush_cache", headers=get_auth_headers(), timeout=30
+            )
+            if flush_response.status_code != 200:
+                raise RuntimeError(
+                    "failed to flush simulation server after automatic ingress probe: "
+                    f"HTTP {flush_response.status_code}"
+                )
+
+    session_prefix_prewarm_summary = None
+    if session_prefix_prewarm:
+        print("Starting canonical session-prefix prewarm...")
+        session_prefix_prewarm_summary = await execute_session_prefix_prewarm(
+            request_func=request_func,
+            workload_path=session_prefix_prewarm_workload_path,
+            rid_prefix=session_prefix_warmup_rid_prefix,
+            api_url=api_url,
+            model_id=model_id,
+            lora_name=lora_name,
+            extra_request_body=extra_request_body,
+            max_concurrency=1 if args.bench_mode == "normal" else None,
+            require_stream_token_evidence=(
+                args.bench_mode == "normal" and not args.disable_stream
+            ),
+        )
+        print(
+            "Session-prefix prewarm completed with "
+            f"{session_prefix_prewarm_summary['request_count']} prefix groups."
+        )
 
     # Build profile URLs for PD separated mode (do this once at the beginning)
     pd_profile_urls = []
@@ -2305,9 +2848,21 @@ async def benchmark(
         accept_length=accept_length,
         plot_throughput=args.plot_throughput,
     )
+    ingress_envelope = None
     if args.bench_mode == "simulation":
         # Get the real metrics from the server, because the server metrics are not reliable during simulation.
         metrics = load_simulation_metrics()
+        if args.simulation_ingress_envelope_ms > 0:
+            metrics, ingress_envelope = apply_simulation_ingress_envelope(
+                metrics, args.simulation_ingress_envelope_ms
+            )
+            ingress_envelope["source"] = (
+                "auto_probe_cache"
+                if simulation_ingress_profile is not None
+                else args.simulation_ingress_envelope_source
+            )
+            if simulation_ingress_profile is not None:
+                ingress_envelope["profile"] = simulation_ingress_profile
 
     print("\n{s:{c}^{n}}".format(s=" Serving Benchmark Result ", n=50, c="="))
     print("{:<40} {:<10}".format("Benchmark Mode:", metrics.bench_mode))
@@ -2456,6 +3011,10 @@ async def benchmark(
             "prefix_cache_reused_ratio": metrics.prefix_cache_reused_ratio,
             "disk_prefetch_ratio": metrics.disk_prefetch_ratio,
         }
+        if ingress_envelope is not None:
+            result["simulation_ingress_envelope"] = ingress_envelope
+        if session_prefix_prewarm_summary is not None:
+            result["session_prefix_prewarm"] = session_prefix_prewarm_summary
     else:
         print(f"Error running benchmark for request rate: {request_rate}")
         print("-" * 30)
@@ -2478,6 +3037,14 @@ async def benchmark(
                 f"{args.backend}_{now}_{args.num_prompts}_{args.dataset_name}.jsonl"
             )
 
+    stream_text_validation = build_stream_text_validation(
+        outputs,
+        applicable=(
+            args.bench_mode == "normal"
+            and args.backend == "sglang"
+            and not args.disable_stream
+        ),
+    )
     per_request_metrics = []
     for request, output in zip(input_requests, outputs):
         output_len = int(output.output_len or 0)
@@ -2518,6 +3085,24 @@ async def benchmark(
                     "flush_cache_after_warmup": bool(args.flush_cache),
                     "success": output.success,
                     "error": output.error,
+                    "first_stream_completion_tokens": output.first_stream_completion_tokens,
+                    "first_stream_text": output.first_stream_text,
+                    "first_stream_text_empty": (
+                        output.first_stream_completion_tokens is not None
+                        and not (output.first_stream_text or "")
+                    ),
+                    "stream_contains_replacement": output.stream_contains_replacement,
+                    "first_token_contains_replacement": (
+                        output.first_token_contains_replacement
+                    ),
+                    "post_first_token_contains_replacement": (
+                        output.post_first_token_contains_replacement
+                    ),
+                    "unclassified_stream_replacement": (
+                        output.unclassified_stream_replacement
+                    ),
+                    "stream_frame_count": output.stream_frame_count,
+                    "stream_token_frame_count": output.stream_token_frame_count,
                 }
             }
         )
@@ -2533,6 +3118,7 @@ async def benchmark(
         "generated_texts": [output.generated_text for output in outputs],
         "errors": [output.error for output in outputs],
         "per_request_metrics": per_request_metrics,
+        "stream_text_validation": stream_text_validation,
     }
 
     # Append results to a JSONL file
@@ -2579,6 +3165,13 @@ def run_benchmark(args_: argparse.Namespace):
     if not hasattr(args, "warmup_rid_prefix"):
         args.warmup_rid_prefix = "bench_serving_warmup"
 
+    if not hasattr(args, "session_prefix_prewarm"):
+        args.session_prefix_prewarm = False
+    if not hasattr(args, "session_prefix_prewarm_workload_path"):
+        args.session_prefix_prewarm_workload_path = ""
+    if not hasattr(args, "session_prefix_warmup_rid_prefix"):
+        args.session_prefix_warmup_rid_prefix = "session_prefix_warmup"
+
     if not hasattr(args, "output_details"):
         args.output_details = False
 
@@ -2590,6 +3183,52 @@ def run_benchmark(args_: argparse.Namespace):
 
     if not hasattr(args, "use_trace_timestamps"):
         args.use_trace_timestamps = False
+    if not hasattr(args, "simulation_ingress_envelope_ms"):
+        args.simulation_ingress_envelope_ms = 0.0
+    if not hasattr(args, "simulation_ingress_envelope_mode"):
+        args.simulation_ingress_envelope_mode = "off"
+    if not hasattr(args, "simulation_ingress_profile_dir"):
+        args.simulation_ingress_profile_dir = ""
+    if not hasattr(args, "simulation_ingress_probe_sizes"):
+        args.simulation_ingress_probe_sizes = 3
+    if not hasattr(args, "simulation_ingress_probe_repeats"):
+        args.simulation_ingress_probe_repeats = 3
+    if not hasattr(args, "simulation_ingress_envelope_source"):
+        args.simulation_ingress_envelope_source = "explicit_fixed_ms"
+    if args.simulation_ingress_envelope_ms < 0 or not np.isfinite(
+        args.simulation_ingress_envelope_ms
+    ):
+        raise ValueError(
+            "--simulation-ingress-envelope-ms must be finite and non-negative"
+        )
+    if args.simulation_ingress_envelope_mode not in {"off", "auto"}:
+        raise ValueError("simulation ingress envelope mode must be off or auto")
+    if (
+        args.simulation_ingress_probe_sizes <= 0
+        or args.simulation_ingress_probe_repeats <= 0
+    ):
+        raise ValueError("simulation ingress probe sizes and repeats must be positive")
+    if args.bench_mode != "simulation" and (
+        args.simulation_ingress_envelope_ms > 0
+        or args.simulation_ingress_envelope_mode == "auto"
+    ):
+        raise ValueError(
+            "simulation ingress envelope is only valid with --bench-mode simulation"
+        )
+    if args.session_prefix_prewarm:
+        if args.backend not in {"sglang", "sglang-native"}:
+            raise ValueError("session prefix prewarm requires the SGLang backend")
+        if args.dataset_name != "hisim-collection":
+            raise ValueError(
+                "session prefix prewarm requires --dataset-name hisim-collection"
+            )
+        if not args.session_prefix_prewarm_workload_path:
+            args.session_prefix_prewarm_workload_path = args.dataset_path
+        if not Path(args.session_prefix_prewarm_workload_path).is_file():
+            raise ValueError(
+                "session prefix prewarm workload does not exist: "
+                f"{args.session_prefix_prewarm_workload_path}"
+            )
     if not hasattr(args, "mooncake_slowdown_factor"):
         args.mooncake_slowdown_factor = 1.0
 
@@ -2766,6 +3405,13 @@ def run_benchmark(args_: argparse.Namespace):
             pd_separated=args.pd_separated,
             flush_cache=args.flush_cache,
             warmup_requests=args.warmup_requests,
+            session_prefix_prewarm=args.session_prefix_prewarm,
+            session_prefix_prewarm_workload_path=(
+                args.session_prefix_prewarm_workload_path
+            ),
+            session_prefix_warmup_rid_prefix=(
+                args.session_prefix_warmup_rid_prefix
+            ),
             use_trace_timestamps=args.use_trace_timestamps,
             mooncake_slowdown_factor=args.mooncake_slowdown_factor,
             mooncake_num_rounds=args.mooncake_num_rounds,
@@ -2801,6 +3447,49 @@ if __name__ == "__main__":
         choices=["simulation", "normal"],
         default="simulation",
         help="Benchmark mode (simulation on/off)",
+    )
+    parser.add_argument(
+        "--simulation-ingress-envelope-ms",
+        type=float,
+        default=float(os.getenv("HISIM_SIMULATION_INGRESS_ENVELOPE_MS", "0")),
+        help=(
+            "Simulation-only fixed client-to-server ingress envelope in milliseconds. "
+            "It is added to TTFT and E2E after simulation and does not change arrivals "
+            "or scheduler behavior."
+        ),
+    )
+    parser.add_argument(
+        "--simulation-ingress-envelope-mode",
+        choices=["off", "auto"],
+        default=os.getenv("HISIM_SIMULATION_INGRESS_ENVELOPE_MODE", "off"),
+        help=(
+            "Simulation-only ingress mode. 'auto' runs a small frontend probe on "
+            "cache miss and stores a machine-local profile. Default: off."
+        ),
+    )
+    parser.add_argument(
+        "--simulation-ingress-profile-dir",
+        default=os.getenv("HISIM_SIMULATION_INGRESS_PROFILE_DIR", ""),
+        help="Cache directory for automatic simulation ingress profiles.",
+    )
+    parser.add_argument(
+        "--simulation-ingress-probe-sizes",
+        type=int,
+        default=int(os.getenv("HISIM_SIMULATION_INGRESS_PROBE_SIZES", "3")),
+        help="Maximum representative input lengths sampled by auto ingress probe.",
+    )
+    parser.add_argument(
+        "--simulation-ingress-probe-repeats",
+        type=int,
+        default=int(os.getenv("HISIM_SIMULATION_INGRESS_PROBE_REPEATS", "3")),
+        help="Probe repetitions per representative input length.",
+    )
+    parser.add_argument(
+        "--simulation-ingress-envelope-source",
+        default=os.getenv(
+            "HISIM_SIMULATION_INGRESS_ENVELOPE_SOURCE", "explicit_fixed_ms"
+        ),
+        help="Audit label describing the source of the simulation ingress value.",
     )
     parser.add_argument(
         "--backend",
@@ -3102,6 +3791,27 @@ if __name__ == "__main__":
         "--warmup-rid-prefix",
         default="bench_serving_warmup",
         help="Prefix for warmup request ids so trace collectors can ignore them.",
+    )
+    parser.add_argument(
+        "--session-prefix-prewarm",
+        action="store_true",
+        help=(
+            "Prewarm one prefix-only request per canonical GSP group after cache "
+            "flush and before benchmark timing."
+        ),
+    )
+    parser.add_argument(
+        "--session-prefix-prewarm-workload-path",
+        default="",
+        help=(
+            "Canonical GSP JSONL used to derive prefix-only warmups. Defaults to "
+            "--dataset-path."
+        ),
+    )
+    parser.add_argument(
+        "--session-prefix-warmup-rid-prefix",
+        default="session_prefix_warmup",
+        help="RID prefix for excluded canonical prefix-prewarm requests.",
     )
     parser.add_argument(
         "--tokenize-prompt",

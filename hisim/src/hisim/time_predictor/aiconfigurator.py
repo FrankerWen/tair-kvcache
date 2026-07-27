@@ -2,6 +2,8 @@ from hisim.spec.data_type import DataType
 from hisim.spec.accelerator import AcceleratorInfo
 from hisim.spec.model import ModelInfo
 import numpy as np
+import bisect
+import inspect
 import os
 import re
 import sys
@@ -17,6 +19,7 @@ from aiconfigurator.sdk.common import (
     MoEQuantMode,
     DatabaseMode,
 )
+
 try:
     from aiconfigurator.sdk.common import SupportedModels
 except ImportError:
@@ -24,11 +27,14 @@ except ImportError:
 from aiconfigurator.sdk.config import RuntimeConfig, ModelConfig
 from aiconfigurator.sdk.inference_session import InferenceSession
 from aiconfigurator.sdk.perf_database import get_database
+
 try:
     from aiconfigurator.sdk.perf_database import get_system_config_path
 except ImportError:
+
     def get_system_config_path():
         return None
+
 
 from hisim.simulation.types import (
     SchedulerConfig,
@@ -89,6 +95,48 @@ MAP_DTYPE_TO_CommQunatMode = {
 
 
 logger = get_logger("hisim")
+
+
+def _build_model_config(
+    *, strict_workload_distribution: bool = False, **kwargs
+) -> ModelConfig:
+    try:
+        parameters = inspect.signature(ModelConfig).parameters.values()
+    except (TypeError, ValueError):
+        parameters = ()
+
+    supports_strict = any(
+        parameter.name == "strict_workload_distribution"
+        or parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+    if supports_strict:
+        kwargs["strict_workload_distribution"] = bool(strict_workload_distribution)
+    elif strict_workload_distribution:
+        raise RuntimeError(
+            "AIC_STRICT_WORKLOAD_DISTRIBUTION=1 requires an aiconfigurator "
+            "ModelConfig with strict_workload_distribution support"
+        )
+
+    return ModelConfig(**kwargs)
+
+
+def resolve_cuda_graph_batch_size(
+    logical_batch_size: int, sched_config: SchedulerConfig
+) -> int:
+    if not (
+        sched_config.cuda_graph_enabled
+        and sched_config.cuda_graph_padding_enabled
+        and sched_config.cuda_graph_batch_sizes
+    ):
+        return logical_batch_size
+    capture_sizes = sorted(
+        {int(value) for value in sched_config.cuda_graph_batch_sizes if int(value) > 0}
+    )
+    index = bisect.bisect_left(capture_sizes, logical_batch_size)
+    if index >= len(capture_sizes):
+        return logical_batch_size
+    return capture_sizes[index]
 
 
 # XGBoost
@@ -332,19 +380,30 @@ def get_perf_model(
     sched_config: SchedulerConfig,
     model: ModelInfo,
     workload_distribution: str = "power_law_1.2",
+    strict_workload_distribution: bool = False,
     moe_backend: Optional[str] = None,
+    module_kv_cache_data_type: Optional[DataType | str] = None,
 ) -> models.BaseModel:
     weight_data_type = sched_config.data_type
     if getattr(model, "quant_method", None) == "fp8":
         weight_data_type = DataType.FP8
 
-    model_config = ModelConfig(
+    if isinstance(module_kv_cache_data_type, str):
+        module_kv_cache_data_type = DataType(module_kv_cache_data_type.upper())
+
+    model_config = _build_model_config(
         pp_size=sched_config.pp_size,
         tp_size=sched_config.tp_size,
-        moe_tp_size=max(1, (sched_config.tp_size * sched_config.dp_size) // max(1, sched_config.ep_size)),
+        moe_tp_size=max(
+            1,
+            (sched_config.tp_size * sched_config.dp_size)
+            // max(1, sched_config.ep_size),
+        ),
         moe_ep_size=sched_config.ep_size,
         attention_dp_size=sched_config.dp_size,
-        overwrite_num_layers=model.num_hidden_layers if model.num_hidden_layers > 0 else 0,
+        overwrite_num_layers=model.num_hidden_layers
+        if model.num_hidden_layers > 0
+        else 0,
         gemm_quant_mode=MAP_DTYPE_TO_GEMMQuantMode.get(
             weight_data_type, GEMMQuantMode.bfloat16
         ),
@@ -362,6 +421,13 @@ def get_perf_model(
         ),
         moe_backend=moe_backend,
         workload_distribution=workload_distribution,
+        strict_workload_distribution=strict_workload_distribution,
+        attention_backend=sched_config.attention_backend or "fa3",
+        mla_module_kvcache_quant_mode=MAP_DTYPE_TO_KVCacheQuantMode.get(
+            module_kv_cache_data_type
+        )
+        if module_kv_cache_data_type is not None
+        else None,
     )
 
     if model.model_type in ["qwen", "qwen2", "qwen3", "llama", "chatglm"]:
@@ -446,7 +512,9 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
         prefill_scale_factor: float = 1,
         decode_scale_factor: float = 1,
         workload_distribution: str = "power_law_1.2",
+        strict_workload_distribution: bool = False,
         moe_backend: Optional[str] = None,
+        module_kv_cache_data_type: Optional[DataType | str] = None,
         ignore_oom_sign: bool = False,
     ):
         super().__init__(model, hw, config)
@@ -455,6 +523,7 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
         self.decode_scale_factor = decode_scale_factor
         self.ignore_oom_sign = ignore_oom_sign
         self.workload_distribution = workload_distribution
+        self.strict_workload_distribution = bool(strict_workload_distribution)
         self.moe_backend = moe_backend
         self.database_path = database_path
         self.database_mode = database_mode
@@ -499,9 +568,13 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
                     def wrapped_nearest_1d_point_helper(
                         x: int, values: list[int], inner_only: bool = False
                     ):
-                        return orig_nearest_1d_point_helper(x, values, inner_only=inner_only)
+                        return orig_nearest_1d_point_helper(
+                            x, values, inner_only=inner_only
+                        )
 
-                    interpolation.nearest_1d_point_helper = wrapped_nearest_1d_point_helper
+                    interpolation.nearest_1d_point_helper = (
+                        wrapped_nearest_1d_point_helper
+                    )
             except ImportError:
                 pass
 
@@ -512,7 +585,9 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
                 config,
                 model,
                 workload_distribution=workload_distribution,
+                strict_workload_distribution=strict_workload_distribution,
                 moe_backend=moe_backend,
+                module_kv_cache_data_type=module_kv_cache_data_type,
             ),
             backend=get_backend(self.config.backend_name),
             database=database,
@@ -571,8 +646,7 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
             for op_name, latency_ms in latency_dict.items()
         }
         source = {
-            str(op_name): _jsonable(src)
-            for op_name, src in (source_dict or {}).items()
+            str(op_name): _jsonable(src) for op_name, src in (source_dict or {}).items()
         }
         scale_factor = (
             float(self.decode_scale_factor)
@@ -611,6 +685,7 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
                 "database_mode": _jsonable(self.database_mode),
                 "database_path": self.database_path,
                 "workload_distribution": self.workload_distribution,
+                "strict_workload_distribution": self.strict_workload_distribution,
                 "moe_backend": self.moe_backend,
                 "prefill_scale_factor": float(self.prefill_scale_factor),
                 "decode_scale_factor": float(self.decode_scale_factor),
@@ -626,6 +701,9 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
             "scaled_total_ms": scaled_total_ms,
             "signed_scaled_total_ms": signed_scaled_total_ms,
             "final_predicted_latency_s": signed_scaled_total_ms / 1e3,
+            "memory": _jsonable(
+                summary.get_memory() if hasattr(summary, "get_memory") else {}
+            ),
             "oom": oom,
             "kv_cache_oom": bool(
                 summary.check_kv_cache_oom()
@@ -644,6 +722,9 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
         if batch.is_decode():
             # Decode: output sequence length (osl) = 2, input sequence length (isl) = mean(past_kv_length)
             isl = int(np.mean([req.past_kv_length for req in batch.reqs]))
+            effective_batch_size = resolve_cuda_graph_batch_size(
+                batch.batch_size, self.config
+            )
             gen_attn_scale = -1
             xgb_metadata = None
             # Try to use XGBoost bucket model
@@ -670,14 +751,22 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
 
             if gen_attn_scale < 0:
                 runtime_config = RuntimeConfig(
-                    batch_size=batch.batch_size, isl=isl, osl=2
+                    batch_size=effective_batch_size,
+                    isl=isl,
+                    osl=2,
+                    kv_cache_num_tokens=batch.unique_kv_cache_tokens(
+                        per_request_extra=2
+                    ),
                 )
             else:
                 runtime_config = RuntimeConfig(
-                    batch_size=batch.batch_size,
+                    batch_size=effective_batch_size,
                     isl=isl,
                     osl=2,
                     gen_seq_imbalance_correction_scale=float(gen_attn_scale),
+                    kv_cache_num_tokens=batch.unique_kv_cache_tokens(
+                        per_request_extra=2
+                    ),
                 )
             summary = self._session.run_static(runtime_config, mode="static_gen")
             latency_dict = summary.get_generation_latency_dict()
@@ -696,6 +785,12 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
                 gen_attn_scale=gen_attn_scale if gen_attn_scale >= 0 else None,
                 xgb_metadata=xgb_metadata,
             )
+            if self._last_breakdown is not None:
+                self._last_breakdown["logical_batch_size"] = int(batch.batch_size)
+                self._last_breakdown["effective_batch_size"] = int(effective_batch_size)
+                self._last_breakdown["cuda_graph_padding_applied"] = bool(
+                    effective_batch_size != batch.batch_size
+                )
 
         else:
             # Prefill: output sequence length (osl) = 1, input sequence length (isl) = mean(past_kv + input), prefix = mean(past_kv)

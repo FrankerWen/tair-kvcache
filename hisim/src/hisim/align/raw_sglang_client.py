@@ -29,6 +29,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--generate-shared-prefix-len", type=int, default=0)
     parser.add_argument("--generate-token-base", type=int, default=1000)
     parser.add_argument("--generate-request-id-prefix", default="generate_batch")
+    parser.add_argument(
+        "--workload-path",
+        default=None,
+        help="Optional canonical workload JSONL used to build a batched /generate payload.",
+    )
     parser.add_argument("--warmup-requests", type=int, default=0)
     stream_group = parser.add_mutually_exclusive_group()
     stream_group.add_argument(
@@ -193,6 +198,37 @@ def build_generate_batch_payload(args: argparse.Namespace) -> dict[str, Any]:
     if args.generate_shared_prefix_len < 0 or args.generate_shared_prefix_len > args.generate_input_len:
         raise SystemExit("--generate-shared-prefix-len must be in [0, --generate-input-len]")
 
+    if args.workload_path:
+        from gsp_workload import compute_workload_sha256, load_manifest, load_workload
+
+        workload_path = Path(args.workload_path)
+        rows = load_workload(workload_path)
+        manifest = load_manifest(workload_path)
+        if manifest.get("workload_sha256") != compute_workload_sha256(workload_path):
+            raise SystemExit("canonical workload SHA256 does not match its manifest")
+        if len(rows) != args.generate_batch_size:
+            raise SystemExit(
+                f"canonical workload row count {len(rows)} does not match "
+                f"--generate-batch-size {args.generate_batch_size}"
+            )
+        for row in rows:
+            if int(row.get("input_length", -1)) != args.generate_input_len:
+                raise SystemExit("canonical workload input length does not match --generate-input-len")
+            if int(row.get("output_length", -1)) != args.generate_output_len:
+                raise SystemExit("canonical workload output length does not match --generate-output-len")
+            if len(row.get("input_ids") or []) != args.generate_input_len:
+                raise SystemExit("canonical workload input_ids length does not match --generate-input-len")
+        return {
+            "input_ids": [list(row["input_ids"]) for row in rows],
+            "rid": [str(row["rid"]) for row in rows],
+            "sampling_params": {
+                "temperature": 0.0,
+                "max_new_tokens": args.generate_output_len,
+                "ignore_eos": True,
+            },
+            "stream": bool(args.stream),
+        }
+
     vocab_size = load_vocab_size(Path(args.model_dir))
     max_token_id = max(vocab_size - 1, 1)
 
@@ -292,6 +328,7 @@ def payload_summary(
         "input_len": args.generate_input_len if is_batch else None,
         "output_len": args.generate_output_len if is_batch else args.random_output_len,
         "shared_prefix_len": args.generate_shared_prefix_len if is_batch else None,
+        "workload_path": args.workload_path if is_batch else None,
     }
 
 
@@ -713,6 +750,116 @@ def run_warmup_requests(
     return rows
 
 
+def session_prefix_prewarm_payload(
+    args: argparse.Namespace,
+) -> dict[str, Any] | None:
+    if not args.workload_path:
+        return None
+    from gsp_workload import build_session_prefix_warmup_payload
+
+    return build_session_prefix_warmup_payload(
+        args.workload_path,
+        stream=bool(args.stream),
+    )
+
+
+def run_session_prefix_prewarm(
+    args: argparse.Namespace,
+    event_path: Path,
+    payload: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if payload is None:
+        return None
+    rid_list = payload_rids(payload)
+    start_ts = time.time()
+    dump_jsonl(
+        event_path,
+        [
+            {
+                "schema": SCHEMA_VERSION,
+                "source": "raw_sglang",
+                "event": "raw_session_prefix_prewarm_begin",
+                "phase": "instant",
+                "ts": start_ts,
+                "rid_list": rid_list,
+                "endpoint": "/generate",
+                "excluded_from_compare": True,
+            }
+        ],
+    )
+    input_ids = payload.get("input_ids")
+    if not isinstance(input_ids, list) or len(input_ids) != len(rid_list):
+        raise ValueError(
+            "session prefix prewarm payload must contain one input_ids row per rid"
+        )
+    expected_output_count = int(
+        (payload.get("sampling_params") or {}).get("max_new_tokens") or 1
+    )
+    request_durations_s: list[float] = []
+    successful_rids: list[str] = []
+    for rid, one_input_ids in zip(rid_list, input_ids):
+        one_payload = copy.deepcopy(payload)
+        one_payload["input_ids"] = one_input_ids
+        one_payload["rid"] = rid
+        request_start_ts = time.time()
+        result = post_generate(
+            args,
+            one_payload,
+            event_path=event_path,
+            start_ts=request_start_ts,
+            rid_list=[rid],
+            excluded_from_compare=True,
+            record_stream_events=False,
+        )
+        request_end_ts = float(result.get("end_ts", time.time()) or time.time())
+        request_durations_s.append(request_end_ts - request_start_ts)
+        stream_state = (result.get("per_rid") or {}).get(rid) or {}
+        output_count = stream_state.get("output_count")
+        if output_count is None:
+            response_items = parse_response_items(
+                result.get("response_payload"), [rid]
+            )
+            output_count = (
+                output_count_from_item(response_items[0][2])
+                if response_items
+                else 0
+            )
+        try:
+            observed_output_count = int(output_count or 0)
+        except (TypeError, ValueError):
+            observed_output_count = 0
+        if observed_output_count < expected_output_count:
+            raise RuntimeError(
+                "session prefix prewarm request returned no usable token: "
+                f"rid={rid!r}, observed_output_count={observed_output_count}, "
+                f"expected={expected_output_count}"
+            )
+        successful_rids.append(rid)
+    end_ts = time.time()
+    row = {
+        "schema": SCHEMA_VERSION,
+        "source": "raw_sglang",
+        "event": "raw_session_prefix_prewarm_e2e",
+        "phase": "duration",
+        "start_ts": start_ts,
+        "end_ts": end_ts,
+        "ts": end_ts,
+        "duration_s": end_ts - start_ts,
+        "rid_list": rid_list,
+        "request_count": len(rid_list),
+        "successful_request_count": len(successful_rids),
+        "successful_rids": successful_rids,
+        "dispatch_policy": "sequential",
+        "max_concurrency": 1,
+        "request_durations_s": request_durations_s,
+        "prefix_lengths": sorted({len(row) for row in payload["input_ids"]}),
+        "endpoint": "/generate",
+        "excluded_from_compare": True,
+    }
+    dump_jsonl(event_path, [row])
+    return row
+
+
 def main() -> None:
     args = parse_args()
     out_dir = Path(args.out_dir)
@@ -722,6 +869,7 @@ def main() -> None:
     metrics_path = out_dir / "client_metrics.jsonl"
 
     payload, rid_list = build_payload(args)
+    prefix_prewarm_payload = session_prefix_prewarm_payload(args)
     if args.mode in ("generate_batch", "direct_batch"):
         with (out_dir / "generate_batch_payload.json").open("w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
@@ -729,6 +877,11 @@ def main() -> None:
 
     warmup_rows = run_warmup_requests(args, event_path, payload)
     flush_row = flush_cache(args, event_path)
+    prefix_prewarm_row = run_session_prefix_prewarm(
+        args,
+        event_path,
+        prefix_prewarm_payload,
+    )
 
     start_ts = time.time()
     rows = [
@@ -743,6 +896,11 @@ def main() -> None:
             "endpoint": "/generate",
             "stream": bool(payload.get("stream")),
             "warmup_request_count": args.warmup_requests,
+            "session_prefix_prewarm_request_count": (
+                0
+                if prefix_prewarm_row is None
+                else prefix_prewarm_row["request_count"]
+            ),
         }
     ]
     dump_jsonl(event_path, rows)
@@ -789,6 +947,16 @@ def main() -> None:
                 "payload_summary": payload_summary(args, payload, rid_list),
                 "warmup_request_count": args.warmup_requests,
                 "warmup_durations_s": [row.get("duration_s") for row in warmup_rows],
+                "session_prefix_prewarm_request_count": (
+                    0
+                    if prefix_prewarm_row is None
+                    else prefix_prewarm_row["request_count"]
+                ),
+                "session_prefix_prewarm_duration_s": (
+                    None
+                    if prefix_prewarm_row is None
+                    else prefix_prewarm_row["duration_s"]
+                ),
                 "flush_cache_after_warmup": bool(flush_row),
                 "flush_cache_duration_s": None if flush_row is None else flush_row.get("duration_s"),
             }
@@ -834,6 +1002,11 @@ def main() -> None:
                     "cached_tokens": response_meta.get("cached_tokens"),
                     "finish_reason": response_meta.get("finish_reason"),
                     "warmup_request_count": args.warmup_requests,
+                    "session_prefix_prewarm_request_count": (
+                        0
+                        if prefix_prewarm_row is None
+                        else prefix_prewarm_row["request_count"]
+                    ),
                     "flush_cache_after_warmup": bool(flush_row),
                 }
             }
@@ -842,16 +1015,26 @@ def main() -> None:
         json.dump(metrics, f, ensure_ascii=False, separators=(",", ":"))
         f.write("\n")
 
-    print_stdout_summary(
-        "raw_sglang",
-        out_dir,
-        summary_metrics := build_stdout_metrics(
-            rid_list=rid_list,
-            duration_s=duration_s,
-            result=result,
-            response_payload=response_payload,
-        ),
+    summary_metrics = build_stdout_metrics(
+        rid_list=rid_list,
+        duration_s=duration_s,
+        result=result,
+        response_payload=response_payload,
     )
+    if prefix_prewarm_row is not None:
+        summary_metrics["session_prefix_prewarm"] = {
+            key: prefix_prewarm_row.get(key)
+            for key in (
+                "request_count",
+                "successful_request_count",
+                "duration_s",
+                "dispatch_policy",
+                "max_concurrency",
+                "rid_list",
+                "prefix_lengths",
+            )
+        }
+    print_stdout_summary("raw_sglang", out_dir, summary_metrics)
     with (out_dir / "summary.json").open("w", encoding="utf-8") as f:
         json.dump(summary_metrics, f, ensure_ascii=False, indent=2, sort_keys=True)
         f.write("\n")
@@ -869,6 +1052,16 @@ def main() -> None:
                 "stream_chunk_count": result.get("chunk_count"),
                 "warmup_request_count": args.warmup_requests,
                 "warmup_durations_s": [row.get("duration_s") for row in warmup_rows],
+                "session_prefix_prewarm_request_count": (
+                    0
+                    if prefix_prewarm_row is None
+                    else prefix_prewarm_row["request_count"]
+                ),
+                "session_prefix_prewarm_duration_s": (
+                    None
+                    if prefix_prewarm_row is None
+                    else prefix_prewarm_row["duration_s"]
+                ),
                 "flush_cache_after_warmup": bool(flush_row),
                 "flush_cache_duration_s": None if flush_row is None else flush_row.get("duration_s"),
             },

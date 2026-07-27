@@ -269,3 +269,42 @@ Max ITL (ms):                            21.47
 
 **误差统计**: 
 采用平均绝对百分比误差**MAPE**，Mean Absolute Percentage Error
+## Simulation ingress envelope
+
+`hisim.simulation.bench_serving` 的 simulation 模式支持可选的客户端到服务端
+入口延迟后处理。该选项不会改变请求 arrival、batching 或 scheduler，只会在
+仿真完成后增加 TTFT 和 E2E 指标：
+
+```bash
+python -m hisim.simulation.bench_serving \
+  --bench-mode simulation \
+  --simulation-ingress-envelope-ms 28.35 \
+  --simulation-ingress-envelope-source independent_probe \
+  <其它 bench_serving 参数>
+```
+
+TPOT、ITL 和吞吐保持不变。输出 JSONL 会记录 envelope 来源以及修正前的
+server-origin 指标。也可以使用环境变量
+`HISIM_SIMULATION_INGRESS_ENVELOPE_MS` 和
+`HISIM_SIMULATION_INGRESS_ENVELOPE_SOURCE`。该选项不能用于 normal 模式。
+
+ACC 和独立 bench_serving 共用同一组 `HISIM_SIMULATION_*` 环境变量。旧的
+`ACC_INGRESS_*` 名称仍作为兼容别名保留，但新脚本应统一使用
+`HISIM_SIMULATION_*`。
+
+也可以显式开启本机自动校准，默认仍为关闭：
+
+```bash
+python -m hisim.simulation.bench_serving \
+  --bench-mode simulation \
+  --simulation-ingress-envelope-mode auto \
+  <其它 bench_serving 参数>
+```
+
+首次缓存未命中时，bench_serving 会在正式 simulation trigger 前选择最多三个
+代表性输入长度，默认各发送三个只生成一个 token 的 probe 请求，通过原生
+`request_received_ts` 计算 ingress，并保存到
+`~/.cache/hisim/ingress_profiles/v1/`。probe 完成后会清理 server cache，避免
+影响正式 workload。后续 fingerprint 相同的运行会直接复用缓存。simulation
+server 需要使用 SGLang `--enable-metrics` 暴露该时间戳。显式传入
+`--simulation-ingress-envelope-ms` 时优先使用显式值，不运行自动 probe。

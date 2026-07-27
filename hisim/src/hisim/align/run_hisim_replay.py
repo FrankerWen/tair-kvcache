@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +14,10 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from hisim.dataset.hisim_collection import (
+    explicit_shared_prefix_metadata,
+    infer_shared_prefix_metadata,
+)
 from hisim_sglang_compare import event_log
 from hisim_sglang_compare.trace_replay_predictor import (
     apply_replay_duration_override,
@@ -42,25 +48,59 @@ def ensure_runtime_cache_env() -> None:
     os.environ.setdefault("HF_HUB_CACHE", str(hf_home / "hub"))
     os.environ.setdefault("HF_MODULES_CACHE", str(hf_home / "modules"))
     flashinfer_base = Path(os.environ["FLASHINFER_WORKSPACE_BASE"])
-    os.environ.setdefault("FLASHINFER_CUBIN_DIR", str(flashinfer_base / ".cache" / "flashinfer" / "cubins"))
+    os.environ.setdefault(
+        "FLASHINFER_CUBIN_DIR",
+        str(flashinfer_base / ".cache" / "flashinfer" / "cubins"),
+    )
     Path(os.environ["HF_HUB_CACHE"]).mkdir(parents=True, exist_ok=True)
     Path(os.environ["HF_MODULES_CACHE"]).mkdir(parents=True, exist_ok=True)
     Path(os.environ["FLASHINFER_CUBIN_DIR"]).mkdir(parents=True, exist_ok=True)
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Replay collected SGLang requests in hisim using actual batch latencies.")
+    parser = argparse.ArgumentParser(
+        description="Replay collected SGLang requests in hisim using actual batch latencies."
+    )
     parser.add_argument("--actual-dir", required=True)
+    parser.add_argument(
+        "--workload-path",
+        default=None,
+        help=(
+            "Canonical workload JSONL. When provided, structural shared-prefix "
+            "metadata is joined onto collected requests by rid."
+        ),
+    )
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--model-path", required=True)
-    parser.add_argument("--hisim-root", default="/workspace/hisim_align/tair-kvcache/hisim")
+    parser.add_argument(
+        "--hisim-root", default="/workspace/hisim_align/tair-kvcache/hisim"
+    )
     parser.add_argument("--sglang-root", default="/workspace/hisim_align/sglang")
     parser.add_argument("--tp-size", type=int, default=1)
     parser.add_argument("--ep-size", type=int, default=1)
     parser.add_argument("--dp-size", type=int, default=1)
+    parser.add_argument("--moe-a2a-backend", default="none")
+    parser.add_argument("--moe-runner-backend", default="auto")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--load-format", default="dummy")
     parser.add_argument("--backend-version", default="0.5.9")
+    parser.add_argument(
+        "--cuda-graph-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Manual predictor-side CUDA Graph enable override.",
+    )
+    parser.add_argument(
+        "--cuda-graph-padding-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Manual predictor-side CUDA Graph padding override.",
+    )
+    parser.add_argument(
+        "--cuda-graph-batch-sizes",
+        default=None,
+        help="Comma-separated predictor-side CUDA Graph capture batch sizes.",
+    )
     parser.add_argument("--sim-accelerator-name", default="NVIDIA H100 PCIe")
     parser.add_argument(
         "--predictor-source",
@@ -74,10 +114,35 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--aic-workload-distribution", default="balanced")
     parser.add_argument(
         "--aic-strict-workload-distribution",
-        action="store_true",
-        help="Require the requested MoE distribution and shape; never fall back.",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Fail instead of falling back when the requested AIC MoE distribution is unavailable.",
     )
     parser.add_argument("--aic-moe-backend", default=None)
+    parser.add_argument(
+        "--attention-backend",
+        default=None,
+        help=(
+            "Manual SGLang attention backend override. Resolution order is manual "
+            "> actual/server_info.json or server.log > fa3."
+        ),
+    )
+    parser.add_argument(
+        "--kv-cache-dtype",
+        default=None,
+        help=(
+            "Manual SGLang runtime KV cache dtype override (for example bfloat16 or fp8_e4m3). "
+            "Resolution order is manual > actual record > BF16."
+        ),
+    )
+    parser.add_argument(
+        "--aic-module-kv-cache-dtype",
+        default="FP8",
+        help=(
+            "Compatibility lookup dtype for legacy WideEP MLA module tables. "
+            "This does not change the runtime/granular KV cache dtype."
+        ),
+    )
     parser.add_argument("--aic-prefill-scale-factor", type=float, default=1.0)
     parser.add_argument("--aic-decode-scale-factor", type=float, default=1.0)
     parser.add_argument("--hbm-capacity-gb", type=int, default=80)
@@ -125,8 +190,166 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def normalize_kv_cache_data_type(value: object) -> str | None:
+    text = str(value or "").strip().lower()
+    if not text or text == "auto":
+        return None
+    if text in {"bf16", "bfloat16", "torch.bfloat16"}:
+        return "BF16"
+    if text in {
+        "fp8",
+        "float8",
+        "fp8_e4m3",
+        "fp8_e5m2",
+        "torch.float8_e4m3fn",
+        "torch.float8_e5m2",
+    }:
+        return "FP8"
+    return text.upper()
+
+
+def load_actual_runtime_record(actual_dir: Path) -> dict[str, object]:
+    record: dict[str, object] = {}
+    server_info_path = actual_dir / "server_info.json"
+    if server_info_path.exists():
+        try:
+            server_info = json.loads(server_info_path.read_text(encoding="utf-8"))
+        except Exception:
+            server_info = {}
+        if isinstance(server_info, dict):
+            attention_backend = str(server_info.get("attention_backend") or "").strip()
+            if attention_backend and attention_backend.lower() != "auto":
+                record["attention_backend"] = attention_backend
+            kv_cache_data_type = normalize_kv_cache_data_type(
+                server_info.get("kv_cache_dtype")
+            )
+            if kv_cache_data_type:
+                record["kv_cache_data_type"] = kv_cache_data_type
+            if "disable_cuda_graph" in server_info:
+                record["cuda_graph_enabled"] = not bool(
+                    server_info.get("disable_cuda_graph")
+                )
+            if "disable_cuda_graph_padding" in server_info:
+                record["cuda_graph_padding_enabled"] = not bool(
+                    server_info.get("disable_cuda_graph_padding")
+                )
+            cuda_graph_bs = server_info.get("cuda_graph_bs")
+            if isinstance(cuda_graph_bs, list):
+                record["cuda_graph_batch_sizes"] = [
+                    int(value) for value in cuda_graph_bs
+                ]
+
+    # SGLang may keep tokenizer-side kv_cache_dtype="auto" in /server_info.
+    # The model runner log records the effective dtype after resolution.
+    server_log_path = actual_dir / "server.log"
+    if server_log_path.exists():
+        text = server_log_path.read_text(encoding="utf-8", errors="replace")
+        if "attention_backend" not in record:
+            match = re.search(r"attention_backend='([^']+)'", text)
+            if match:
+                record["attention_backend"] = match.group(1)
+        if "kv_cache_data_type" not in record:
+            match = re.search(r"Using KV cache dtype:\s*([^\s]+)", text)
+            if match:
+                kv_cache_data_type = normalize_kv_cache_data_type(match.group(1))
+                if kv_cache_data_type:
+                    record["kv_cache_data_type"] = kv_cache_data_type
+        if "cuda_graph_enabled" not in record:
+            match = re.search(r"disable_cuda_graph=(True|False)", text)
+            if match:
+                record["cuda_graph_enabled"] = match.group(1) == "False"
+        if "cuda_graph_padding_enabled" not in record:
+            match = re.search(r"disable_cuda_graph_padding=(True|False)", text)
+            if match:
+                record["cuda_graph_padding_enabled"] = match.group(1) == "False"
+        if "cuda_graph_batch_sizes" not in record:
+            match = re.search(r"cuda_graph_bs=\[([^\]]*)\]", text)
+            if match:
+                record["cuda_graph_batch_sizes"] = [
+                    int(value.strip())
+                    for value in match.group(1).split(",")
+                    if value.strip()
+                ]
+    return record
+
+
+def resolve_aic_runtime_config(args: argparse.Namespace) -> dict[str, object]:
+    actual_record = load_actual_runtime_record(Path(args.actual_dir))
+    attention_backend = (
+        str(args.attention_backend).strip()
+        if args.attention_backend
+        else actual_record.get("attention_backend", "fa3")
+    )
+    kv_cache_data_type = (
+        normalize_kv_cache_data_type(args.kv_cache_dtype)
+        if args.kv_cache_dtype
+        else actual_record.get("kv_cache_data_type", "BF16")
+    )
+    manual_graph_enabled = getattr(args, "cuda_graph_enabled", None)
+    manual_graph_padding_enabled = getattr(args, "cuda_graph_padding_enabled", None)
+    manual_graph_batch_sizes = getattr(args, "cuda_graph_batch_sizes", None)
+    if isinstance(manual_graph_batch_sizes, str):
+        manual_graph_batch_sizes = [
+            int(value.strip())
+            for value in manual_graph_batch_sizes.split(",")
+            if value.strip()
+        ]
+    cuda_graph_enabled = (
+        bool(manual_graph_enabled)
+        if manual_graph_enabled is not None
+        else bool(actual_record.get("cuda_graph_enabled", False))
+    )
+    cuda_graph_padding_enabled = (
+        bool(manual_graph_padding_enabled)
+        if manual_graph_padding_enabled is not None
+        else bool(actual_record.get("cuda_graph_padding_enabled", False))
+    )
+    cuda_graph_batch_sizes = (
+        list(manual_graph_batch_sizes)
+        if manual_graph_batch_sizes is not None
+        else list(actual_record.get("cuda_graph_batch_sizes", []) or [])
+    )
+    return {
+        "attention_backend": attention_backend or "fa3",
+        "attention_backend_source": (
+            "manual"
+            if args.attention_backend
+            else "actual"
+            if "attention_backend" in actual_record
+            else "default"
+        ),
+        "kv_cache_data_type": kv_cache_data_type or "BF16",
+        "kv_cache_data_type_source": (
+            "manual"
+            if args.kv_cache_dtype
+            else "actual"
+            if "kv_cache_data_type" in actual_record
+            else "default"
+        ),
+        "module_kv_cache_data_type": (
+            normalize_kv_cache_data_type(args.aic_module_kv_cache_dtype) or "FP8"
+        ),
+        "cuda_graph_enabled": cuda_graph_enabled,
+        "cuda_graph_padding_enabled": bool(
+            cuda_graph_enabled and cuda_graph_padding_enabled
+        ),
+        "cuda_graph_batch_sizes": cuda_graph_batch_sizes,
+    }
+
+
+def to_sglang_kv_cache_dtype(value: str) -> str:
+    return {
+        "BF16": "bfloat16",
+        "FP8": "fp8_e4m3",
+    }.get(value.upper(), value.lower())
+
+
 def ensure_paths(args: argparse.Namespace) -> None:
-    for path in (Path(args.hisim_root) / "src", Path(args.sglang_root) / "python", Path(__file__).resolve().parent):
+    for path in (
+        Path(args.hisim_root) / "src",
+        Path(args.sglang_root) / "python",
+        Path(__file__).resolve().parent,
+    ):
         s = str(path)
         if s not in sys.path:
             sys.path.insert(0, s)
@@ -139,7 +362,11 @@ def print_stdout_summary(out_dir: Path, metrics: dict[str, object]) -> None:
         "out_dir": str(out_dir),
         "metrics": metrics,
     }
-    print("\n" + STDOUT_SUMMARY_PREFIX + json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    print(
+        "\n"
+        + STDOUT_SUMMARY_PREFIX
+        + json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    )
 
 
 def actual_overlap_enabled(actual_events: list[dict]) -> bool:
@@ -150,11 +377,90 @@ def actual_overlap_enabled(actual_events: list[dict]) -> bool:
 
 
 def request_rids(rows: list[dict]) -> set[str]:
-    return {
-        str(row.get("rid"))
-        for row in rows
-        if row.get("rid") is not None
-    }
+    return {str(row.get("rid")) for row in rows if row.get("rid") is not None}
+
+
+def workload_identity(path: Path | None) -> dict[str, str] | None:
+    if path is None:
+        return None
+    resolved = path.resolve()
+    digest = hashlib.sha256()
+    with resolved.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    sha256 = digest.hexdigest()
+    manifest_path = resolved.with_suffix(".manifest.json")
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_sha = manifest.get("workload_sha256")
+        if manifest_sha != sha256:
+            raise ValueError(
+                "canonical workload SHA256 does not match its manifest: "
+                f"{sha256} != {manifest_sha}"
+            )
+    return {"path": str(resolved), "sha256": sha256}
+
+
+def _rows_by_unique_rid(rows: list[dict], source: str) -> dict[str, dict]:
+    by_rid: dict[str, dict] = {}
+    for index, row in enumerate(rows):
+        rid_value = row.get("rid")
+        if rid_value is None or str(rid_value).strip() == "":
+            raise ValueError(f"{source} row {index} is missing rid")
+        rid = str(rid_value)
+        if rid in by_rid:
+            raise ValueError(f"{source} contains duplicate rid: {rid}")
+        by_rid[rid] = row
+    return by_rid
+
+
+def inject_workload_shared_prefix_metadata(
+    actual_rows: list[dict], workload_rows: list[dict]
+) -> list[dict]:
+    """Join canonical structural metadata onto measured rows by request id.
+
+    Only the two structural fields are copied. In particular, a workload-side
+    ``final_prefix_cache_len`` can never replace the measured cache observation.
+    """
+    actual_by_rid = _rows_by_unique_rid(actual_rows, "actual requests")
+    workload_by_rid = _rows_by_unique_rid(workload_rows, "canonical workload")
+    actual_rids = set(actual_by_rid)
+    workload_rids = set(workload_by_rid)
+    if actual_rids != workload_rids:
+        missing_from_actual = sorted(workload_rids - actual_rids)
+        missing_from_workload = sorted(actual_rids - workload_rids)
+        raise ValueError(
+            "canonical workload rid set does not match actual requests: "
+            f"missing_from_actual={missing_from_actual[:10]}, "
+            f"missing_from_workload={missing_from_workload[:10]}"
+        )
+
+    structural_by_rid: dict[str, dict] = {}
+    for rid, row in workload_by_rid.items():
+        if "shared_prefix_length" not in row or "shared_prefix_id" not in row:
+            raise ValueError(
+                "canonical workload row must declare shared_prefix_length and "
+                f"shared_prefix_id: rid={rid}"
+            )
+        structural = explicit_shared_prefix_metadata(row)
+        assert structural is not None
+        structural_by_rid[rid] = structural
+        actual = actual_by_rid[rid]
+        if list(actual.get("input_ids") or []) != list(row.get("input_ids") or []):
+            raise ValueError(f"canonical workload input_ids mismatch: rid={rid}")
+        if "output_length" in row:
+            actual_output_length = actual.get(
+                "requested_output_length", actual.get("output_length")
+            )
+            if int(actual_output_length or 0) != int(row.get("output_length") or 0):
+                raise ValueError(f"canonical workload output_length mismatch: rid={rid}")
+
+    merged_rows = []
+    for row in actual_rows:
+        merged = dict(row)
+        merged.update(structural_by_rid[str(row["rid"])])
+        merged_rows.append(merged)
+    return merged_rows
 
 
 def event_rid_list(row: dict) -> list[str]:
@@ -165,9 +471,7 @@ def event_rid_list(row: dict) -> list[str]:
     requests = row.get("requests") or []
     if requests and isinstance(requests[0], dict):
         return [
-            str(req.get("rid", ""))
-            for req in requests
-            if req.get("rid") is not None
+            str(req.get("rid", "")) for req in requests if req.get("rid") is not None
         ]
     return []
 
@@ -187,7 +491,12 @@ def row_matches_rids(row: dict, include_rids: set[str] | None) -> bool:
     return any(rid in include_rids for rid in event_rid_list(row))
 
 
-def write_sim_config(args: argparse.Namespace, out_dir: Path) -> Path:
+def write_sim_config(
+    args: argparse.Namespace,
+    out_dir: Path,
+    aic_runtime_config: dict[str, object],
+    canonical_workload: dict[str, str] | None = None,
+) -> Path:
     predictor_config = {
         "name": "aiconfigurator",
         "device_name": args.aic_device_name,
@@ -198,6 +507,13 @@ def write_sim_config(args: argparse.Namespace, out_dir: Path) -> Path:
         "workload_distribution": args.aic_workload_distribution,
         "strict_workload_distribution": args.aic_strict_workload_distribution,
         "ignore_oom_sign": True,
+        "module_kv_cache_data_type": aic_runtime_config["module_kv_cache_data_type"],
+        "workload_path": (
+            canonical_workload["path"] if canonical_workload is not None else None
+        ),
+        "workload_sha256": (
+            canonical_workload["sha256"] if canonical_workload is not None else None
+        ),
     }
     if args.aic_database_path:
         predictor_config["database_path"] = args.aic_database_path
@@ -213,12 +529,20 @@ def write_sim_config(args: argparse.Namespace, out_dir: Path) -> Path:
             "num_device_per_node": 8,
         },
         "predictor": predictor_config,
+        "workload": canonical_workload,
         "scheduler": {
             "tp_size": args.tp_size,
             "ep_size": args.ep_size,
             "dp_size": args.dp_size,
+            "moe_a2a_backend": args.moe_a2a_backend,
+            "moe_runner_backend": args.moe_runner_backend,
             "backend_name": "sglang",
             "backend_version": args.backend_version,
+            "cuda_graph_enabled": aic_runtime_config["cuda_graph_enabled"],
+            "cuda_graph_padding_enabled": aic_runtime_config[
+                "cuda_graph_padding_enabled"
+            ],
+            "cuda_graph_batch_sizes": aic_runtime_config["cuda_graph_batch_sizes"],
         },
     }
     path = out_dir / "hisim_config.json"
@@ -261,7 +585,9 @@ def write_offline_event_replay(
                 "forward_latency": forward_latency,
                 "forward_latency_source": forward_latency_source,
                 "replay_duration_override": row.get("replay_duration_override"),
-                "host_forward_latency": row.get("host_duration_s", row.get("duration_s")),
+                "host_forward_latency": row.get(
+                    "host_duration_s", row.get("duration_s")
+                ),
                 "cuda_forward_latency": row.get("duration_cuda_s"),
                 "l2_load_latency": 0.0,
                 "l2_backup_latency": 0.0,
@@ -287,7 +613,9 @@ def write_offline_event_replay(
             {
                 "rid": row.get("rid"),
                 "input_length": row.get("input_length"),
-                "output_length": row.get("requested_output_length", row.get("output_length")),
+                "output_length": row.get(
+                    "requested_output_length", row.get("output_length")
+                ),
                 "actual_output_length": row.get("actual_output_length"),
                 "created_time": row.get("timestamp"),
                 "queue_start": row.get("queue_start"),
@@ -302,7 +630,9 @@ def write_offline_event_replay(
         "offline_event_replay": True,
         "iteration_count": len(iteration_rows),
         "request_count": len(request_rows),
-        "total_forward_latency_s": sum(float(row["forward_latency"]) for row in iteration_rows),
+        "total_forward_latency_s": sum(
+            float(row["forward_latency"]) for row in iteration_rows
+        ),
     }
     event_log.write_summary("replay_metrics.json", metrics)
     event_log.write_event("offline_event_replay_done", phase="instant", metrics=metrics)
@@ -331,7 +661,9 @@ class ForwardOnlyClock:
         self.base_ts = base_ts
         self.points: list[tuple[float, float]] = []
         cursor = 0.0
-        for index, row in enumerate(actual_forward_batches(actual_events, include_rids=include_rids)):
+        for index, row in enumerate(
+            actual_forward_batches(actual_events, include_rids=include_rids)
+        ):
             row = apply_replay_duration_override(
                 row,
                 index,
@@ -403,8 +735,7 @@ def build_overlap_scheduler_clock_points(
             selected_ts = float(selected.get("ts") or 0.0)
             while (
                 recv_index < len(recv_rows)
-                and float(recv_rows[recv_index].get("ts") or 0.0)
-                <= selected_ts + 1e-9
+                and float(recv_rows[recv_index].get("ts") or 0.0) <= selected_ts + 1e-9
             ):
                 current_recv_ts = float(recv_rows[recv_index].get("ts") or 0.0)
                 recv_index += 1
@@ -461,7 +792,9 @@ def write_overlap_scheduler_clock(
     payload = {
         "schema": "hisim_overlap_scheduler_clock.v1",
         "source": source,
-        "time_domain": "projected_forward_time" if clock is not None else "raw_relative_time",
+        "time_domain": "projected_forward_time"
+        if clock is not None
+        else "raw_relative_time",
         "base_ts": base_ts,
         "points": points,
     }
@@ -502,7 +835,11 @@ def load_torch_profile_duration_overrides(
         return None
     summary_path = actual_dir / "torch_profile_batch_summary.json"
     if not summary_path.exists():
-        summary_path = actual_dir.parent / "compare_semantic_two_axis" / "torch_profile_batch_summary.json"
+        summary_path = (
+            actual_dir.parent
+            / "compare_semantic_two_axis"
+            / "torch_profile_batch_summary.json"
+        )
     if summary_path.exists():
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
         rows = summary.get("batches") or []
@@ -541,7 +878,8 @@ def load_torch_profile_duration_overrides(
                 "duration_source": source,
                 "profile_trace_file": row.get("profile_trace_file"),
                 "profile_batch_order": row.get("profile_batch_order"),
-                "profile_probe_rid_list": row.get("profile_probe_rid_list") or row.get("rid_list"),
+                "profile_probe_rid_list": row.get("profile_probe_rid_list")
+                or row.get("rid_list"),
                 "gpu_kernel_count": row.get("gpu_kernel_count"),
                 "gpu_stream_count": row.get("gpu_stream_count"),
                 "gpu_busy_span_s": row.get("gpu_busy_span_s"),
@@ -559,21 +897,32 @@ class JsonlReplayDataset:
         output_length_source: str = "requested",
         clock: ForwardOnlyClock | None = None,
         request_cpu_visible_times: dict[str, float] | None = None,
+        request_rows: list[dict] | None = None,
     ):
-        rows = event_log.load_jsonl(path)
+        rows = (
+            event_log.load_jsonl(path)
+            if request_rows is None
+            else [dict(row) for row in request_rows]
+        )
         if not rows:
             raise ValueError(f"No replay requests found in {path}")
         time_field = "created_time" if "created_time" in rows[0] else "timestamp"
         min_created = min(float(row.get(time_field, 0.0) or 0.0) for row in rows)
+        prefix_metadata = infer_shared_prefix_metadata(rows)
         self.requests = []
-        for row in rows:
+        for row_index, row in enumerate(rows):
             raw_created = float(row.get(time_field, 0.0) or 0.0)
             created_time = (
                 clock.project(raw_created)
                 if clock is not None
                 else raw_created - min_created
             )
-            custom_params = {"created_time": created_time}
+            custom_params = {
+                "created_time": created_time,
+                **prefix_metadata[row_index],
+            }
+            if row.get("final_prefix_cache_len") is not None:
+                custom_params["final_prefix_cache_len"] = row["final_prefix_cache_len"]
             rid = row.get("rid")
             if rid is not None and request_cpu_visible_times is not None:
                 cpu_visible_time = request_cpu_visible_times.get(str(rid))
@@ -628,17 +977,57 @@ def main() -> None:
     os.environ["HISIM_NUM_WARMUP"] = "0"
     os.environ["HISIM_SGLANG_CMP_OUT_DIR"] = str(out_dir)
     os.environ["HISIM_SGLANG_CMP_SOURCE"] = "hisim_replay"
-    os.environ["FLASHINFER_DISABLE_VERSION_CHECK"] = os.getenv("FLASHINFER_DISABLE_VERSION_CHECK", "1")
+    os.environ["FLASHINFER_DISABLE_VERSION_CHECK"] = os.getenv(
+        "FLASHINFER_DISABLE_VERSION_CHECK", "1"
+    )
     event_log.configure(out_dir, source="hisim_replay")
 
-    sim_config = write_sim_config(args, out_dir)
+    workload_path = Path(args.workload_path).resolve() if args.workload_path else None
+    canonical_workload = workload_identity(workload_path)
+    session_prefix_warmup_rows: list[dict] = []
+    if workload_path is not None:
+        from gsp_workload import build_session_prefix_warmup_rows
+
+        session_prefix_warmup_rows = build_session_prefix_warmup_rows(workload_path)
+    aic_runtime_config = resolve_aic_runtime_config(args)
+    sim_config = write_sim_config(
+        args,
+        out_dir,
+        aic_runtime_config,
+        canonical_workload=canonical_workload,
+    )
     os.environ["HISIM_CONFIG_PATH"] = str(sim_config)
+    event_log.write_event(
+        "hisim_aic_runtime_config",
+        phase="instant",
+        **aic_runtime_config,
+    )
 
     actual_events = event_log.load_jsonl(Path(args.actual_dir) / "events.jsonl")
     requests_path = Path(args.actual_dir) / "requests.jsonl"
     if not requests_path.exists():
         raise FileNotFoundError(f"Missing actual requests dataset: {requests_path}")
     actual_request_rows = event_log.load_jsonl(requests_path)
+    if workload_path is not None:
+        workload_rows = event_log.load_jsonl(workload_path)
+        if not workload_rows:
+            raise ValueError(f"No canonical workload requests found in {workload_path}")
+        actual_request_rows = inject_workload_shared_prefix_metadata(
+            actual_request_rows,
+            workload_rows,
+        )
+    event_log.write_event(
+        "hisim_replay_workload_metadata",
+        phase="instant",
+        enabled=workload_path is not None,
+        workload_path=str(workload_path) if workload_path is not None else None,
+        workload_sha256=(
+            canonical_workload["sha256"] if canonical_workload is not None else None
+        ),
+        request_count=len(actual_request_rows),
+        session_prefix_prewarm=bool(session_prefix_warmup_rows),
+        session_prefix_warmup_request_count=len(session_prefix_warmup_rows),
+    )
     official_rids = request_rids(actual_request_rows)
 
     duration_overrides_by_index = load_torch_profile_duration_overrides(
@@ -650,7 +1039,9 @@ def main() -> None:
         phase="instant",
         requested_source=args.replay_duration_source,
         predictor_source=args.predictor_source,
-        override_count=0 if duration_overrides_by_index is None else len(duration_overrides_by_index),
+        override_count=0
+        if duration_overrides_by_index is None
+        else len(duration_overrides_by_index),
         effective_source=(
             "actual"
             if duration_overrides_by_index is None
@@ -674,7 +1065,14 @@ def main() -> None:
             include_rids=official_rids,
         )
         print_stdout_summary(out_dir, metrics or {})
-        print(json.dumps({"out_dir": str(out_dir), "metrics": metrics}, ensure_ascii=False, indent=2, sort_keys=True))
+        print(
+            json.dumps(
+                {"out_dir": str(out_dir), "metrics": metrics},
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+        )
         return
 
     install_h100_accelerator(
@@ -685,14 +1083,17 @@ def main() -> None:
 
     replay_batches = actual_forward_batches(actual_events, include_rids=official_rids)
     has_cuda_event_durations = any(
-        row.get("duration_cuda_s") is not None or row.get("duration_cuda_ms") is not None
+        row.get("duration_cuda_s") is not None
+        or row.get("duration_cuda_ms") is not None
         for row in replay_batches
     )
 
     host_overhead_s = 0.0
     client_metrics_path = Path(args.actual_dir) / "client_metrics.jsonl"
     if has_cuda_event_durations:
-        print("[hisim] Skipping Host CPU/API overhead because CUDA event batch durations are available.")
+        print(
+            "[hisim] Skipping Host CPU/API overhead because CUDA event batch durations are available."
+        )
     elif client_metrics_path.exists():
         try:
             text = client_metrics_path.read_text(encoding="utf-8")
@@ -703,12 +1104,16 @@ def main() -> None:
                     mean_tpot_ms = metrics.get("mean_tpot_ms")
                     if mean_tpot_ms is not None:
                         host_overhead_s = max(0.0, (mean_tpot_ms / 1000.0) - 0.001)
-                        print(f"[hisim] Calculated Host CPU/API overhead: {host_overhead_s:.4f}s per decode token step")
+                        print(
+                            f"[hisim] Calculated Host CPU/API overhead: {host_overhead_s:.4f}s per decode token step"
+                        )
                         break
                 except Exception:
                     continue
         except Exception as e:
-            print(f"[hisim] Warning failed to parse client_metrics.jsonl for Host overhead: {e}")
+            print(
+                f"[hisim] Warning failed to parse client_metrics.jsonl for Host overhead: {e}"
+            )
     event_log.write_event(
         "hisim_replay_host_overhead_config",
         phase="instant",
@@ -739,9 +1144,25 @@ def main() -> None:
             workload_distribution=args.aic_workload_distribution,
             strict_workload_distribution=args.aic_strict_workload_distribution,
             moe_backend=args.aic_moe_backend,
+            attention_backend=aic_runtime_config["attention_backend"],
+            attention_backend_source=aic_runtime_config["attention_backend_source"],
+            kv_cache_data_type=aic_runtime_config["kv_cache_data_type"],
+            kv_cache_data_type_source=aic_runtime_config["kv_cache_data_type_source"],
+            module_kv_cache_data_type=aic_runtime_config["module_kv_cache_data_type"],
             prefill_scale_factor=args.aic_prefill_scale_factor,
             decode_scale_factor=args.aic_decode_scale_factor,
             deepgemm_disabled=os.environ.get("SGLANG_ENABLE_JIT_DEEPGEMM") == "0",
+            tp_size=args.tp_size,
+            ep_size=args.ep_size,
+            dp_size=args.dp_size,
+            sglang_moe_a2a_backend=args.moe_a2a_backend,
+            sglang_moe_runner_backend=args.moe_runner_backend,
+            workload_path=(
+                canonical_workload["path"] if canonical_workload is not None else None
+            ),
+            workload_sha256=(
+                canonical_workload["sha256"] if canonical_workload is not None else None
+            ),
         )
     event_log.write_event(
         "hisim_replay_predictor_source",
@@ -750,7 +1171,9 @@ def main() -> None:
     )
     patch_hisim_mock_allocators()
     replay_enable_overlap = actual_overlap_enabled(actual_events)
-    os.environ["HISIM_SGLANG_REPLAY_ENABLE_OVERLAP"] = "1" if replay_enable_overlap else "0"
+    os.environ["HISIM_SGLANG_REPLAY_ENABLE_OVERLAP"] = (
+        "1" if replay_enable_overlap else "0"
+    )
     os.environ.pop("HISIM_OVERLAP_SCHEDULER_CLOCK_PATH", None)
     event_log.write_event(
         "hisim_replay_overlap_config",
@@ -763,6 +1186,7 @@ def main() -> None:
     from hisim.simulation.types import BenchmarkConfig
     from hisim.simulation.sglang.sglang_bench import SGLangBenchmarkRunner
     from sglang.srt.server_args import ServerArgs
+
     event_log.write_event("hisim_replay_imports_end", phase="instant")
 
     event_log.write_event("hisim_replay_server_args_begin", phase="instant")
@@ -772,15 +1196,27 @@ def main() -> None:
         trust_remote_code=True,
         device=args.device,
         tp_size=args.tp_size,
+        ep_size=args.ep_size,
+        dp_size=args.dp_size,
+        moe_a2a_backend=args.moe_a2a_backend,
+        moe_runner_backend=args.moe_runner_backend,
         mem_fraction_static=args.mem_fraction_static,
         max_total_tokens=args.max_total_tokens,
         chunked_prefill_size=args.chunked_prefill_size,
+        attention_backend=aic_runtime_config["attention_backend"],
+        kv_cache_dtype=to_sglang_kv_cache_dtype(
+            aic_runtime_config["kv_cache_data_type"]
+        ),
         disable_cuda_graph=True,
         disable_overlap_schedule=not replay_enable_overlap,
     )
     event_log.write_event("hisim_replay_server_args_end", phase="instant")
-    time_field = "created_time" if "created_time" in actual_request_rows[0] else "timestamp"
-    min_created = min(float(row.get(time_field, 0.0) or 0.0) for row in actual_request_rows)
+    time_field = (
+        "created_time" if "created_time" in actual_request_rows[0] else "timestamp"
+    )
+    min_created = min(
+        float(row.get(time_field, 0.0) or 0.0) for row in actual_request_rows
+    )
     replay_clock = ForwardOnlyClock(
         actual_events,
         base_ts=min_created,
@@ -799,7 +1235,9 @@ def main() -> None:
     scheduler_clock_source = None
     request_cpu_visible_times: dict[str, float] | None = None
     if replay_enable_overlap:
-        scheduler_projection_clock = None if args.no_clock_project_arrival else replay_clock
+        scheduler_projection_clock = (
+            None if args.no_clock_project_arrival else replay_clock
+        )
         (
             scheduler_clock_path,
             scheduler_clock_points,
@@ -836,7 +1274,9 @@ def main() -> None:
         "hisim_replay_overlap_request_visibility_config",
         phase="instant",
         enabled=bool(replay_enable_overlap and request_cpu_visible_times),
-        point_count=0 if request_cpu_visible_times is None else len(request_cpu_visible_times),
+        point_count=0
+        if request_cpu_visible_times is None
+        else len(request_cpu_visible_times),
         source="request_recv" if request_cpu_visible_times else None,
         time_domain=(
             "raw_relative_time"
@@ -850,11 +1290,36 @@ def main() -> None:
         output_length_source=args.replay_output_length_source,
         clock=None if args.no_clock_project_arrival else replay_clock,
         request_cpu_visible_times=request_cpu_visible_times,
+        request_rows=actual_request_rows,
     )
     event_log.write_event("hisim_replay_runner_init_begin", phase="instant")
     runner = SGLangBenchmarkRunner(server_args=server_args)
     event_log.write_event("hisim_replay_runner_init_end", phase="instant")
     try:
+        if session_prefix_warmup_rows:
+            warmup_dataset = JsonlReplayDataset(
+                requests_path,
+                with_queue_start=False,
+                output_length_source="requested",
+                request_rows=session_prefix_warmup_rows,
+            )
+            event_log.write_event(
+                "hisim_session_prefix_prewarm_begin",
+                phase="instant",
+                request_count=len(session_prefix_warmup_rows),
+                excluded_from_metrics=True,
+            )
+            warmup_metrics = runner.benchmark(
+                BenchmarkConfig(with_queue_start=False),
+                dataset=warmup_dataset,
+            )
+            event_log.write_event(
+                "hisim_session_prefix_prewarm_end",
+                phase="instant",
+                request_count=len(session_prefix_warmup_rows),
+                excluded_from_metrics=True,
+                warmup_metrics=warmup_metrics,
+            )
         event_log.write_event("hisim_replay_benchmark_begin", phase="instant")
         metrics = runner.benchmark(
             BenchmarkConfig(with_queue_start=args.with_queue_start),
@@ -867,7 +1332,14 @@ def main() -> None:
         runner.shutdown()
 
     print_stdout_summary(out_dir, metrics or {})
-    print(json.dumps({"out_dir": str(out_dir), "metrics": metrics}, ensure_ascii=False, indent=2, sort_keys=True))
+    print(
+        json.dumps(
+            {"out_dir": str(out_dir), "metrics": metrics},
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+    )
 
 
 if __name__ == "__main__":

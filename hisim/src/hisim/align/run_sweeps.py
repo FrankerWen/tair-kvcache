@@ -6,6 +6,8 @@ import subprocess
 import argparse
 import shutil
 import math
+import hashlib
+import socket
 from pathlib import Path
 import matplotlib.pyplot as plt
 
@@ -47,8 +49,10 @@ ENV_DEFAULTS = {
     "NUM_LAYERS": "7",
     "MAX_POSITION_EMBEDDINGS": "163840",
     "TP_SIZE": "1",
+    "EP_SIZE": "1",
+    "DP_SIZE": "1",
     "LOAD_FORMAT": "dummy",
-    "MAX_TOTAL_TOKENS": "655360",
+    "MAX_TOTAL_TOKENS": "655360", ##先严格复现实机调度，后期验证 SGLang 默认行为，应不传 --max-total-tokens
     "MEM_FRACTION_STATIC": "0.8",
     "CHUNKED_PREFILL_SIZE": "8192",
     "REPLAY_OUTPUT_LENGTH_SOURCE": "requested",
@@ -63,13 +67,19 @@ ENV_DEFAULTS = {
     "AIC_SIM_ACCELERATOR_NAME": "NVIDIA H100 PCIe",
     "AIC_DEVICE_NAME": "h100_pcie",
     "AIC_DATABASE_MODE": "HYBRID",
-    "AIC_STRICT_WORKLOAD_DISTRIBUTION": "0",
     "SGLANG_EP_DISPATCH_ALGORITHM": "fake",
     "SGLANG_DISABLE_SHARED_EXPERTS_FUSION": "1",
+    "SGLANG_MOE_A2A_BACKEND": "none",
+    "SGLANG_MOE_RUNNER_BACKEND": "auto",
     "AIC_WORKLOAD_DISTRIBUTION": "balanced",
+    "AIC_STRICT_WORKLOAD_DISTRIBUTION": "0",
     "AIC_MOE_BACKEND": "",
+    "SGLANG_ATTENTION_BACKEND": "",
+    "SGLANG_KV_CACHE_DTYPE": "",
+    "AIC_MODULE_KV_CACHE_DTYPE": "FP8",
     "SGLANG_ENABLE_JIT_DEEPGEMM": "1",
     "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM": "1",
+    "SGLANG_RANDOM_SEED": "1",
     "REAL_CUDA_VISIBLE_DEVICES": "4",
     "CUDA_VISIBLE_DEVICES": "4",
     "SKIP_COLLECT": "1",
@@ -93,22 +103,228 @@ ENV_DEFAULTS = {
     "ACC_SIM_WARMUP_REQUESTS": "0",
     "ACC_BENCH_FLUSH_CACHE": "0",
     "BENCH_REQUEST_ID_PREFIX": "acc_bench",
-    "BENCH_SEED": "1"
+    "BENCH_SEED": "1",
+    "GSP_ORDER_POLICY": "round_robin",
+    "GSP_CONTENT_SEED": "11",
+    "GSP_ORDER_SEED": "11",
+    "GSP_ARRIVAL_SEED": "11",
+    "GSP_SESSION_PREFIX_PREWARM": "0",
+    "GSP_SESSION_PREFIX_WARMUP_RID_PREFIX": "session_prefix_warmup",
+    "GSP_SESSION_PREFIX_MIN_MEM_FRACTION_STATIC": "0.91",
+    "GSP_SINGLE_BATCH_MAX_NUM_GROUPS": "24",
+    "GSP_SINGLE_BATCH_MIN_INDEPENDENT_PREFIX_RATIO": "0.60",
+    "GSP_RPS_NUM_PROMPTS": "96",
+    "GSP_RPS_NUM_GROUPS": "16",
+    "GSP_RPS_ACTIVE_REQUESTS": "64",
+    "GENERATE_TOKEN_BASE": "1000",
+    "WORKLOAD_TEXT_VALIDATION": "1",
+    "WORKLOAD_TEXT_VALIDATION_MAX_ATTEMPTS": "8",
+    "WORKLOAD_TOKEN_BASE_STEP": "1000",
+    "WORKLOAD_CONTENT_SEED_STEP": "1",
+    "WORKLOAD_EXPECTED_SHAPE_SHA256": "",
+    "WORKLOAD_TEXT_CANDIDATE_CACHE": "1",
+    "WORKLOAD_TEXT_CANDIDATE_CACHE_DIR": "",
 }
 
 
 def expected_aic_workload_distribution(env: dict | None = None) -> str:
-    """Return the AIC distribution contract used to validate replay artifacts."""
+    """Return the configured AIC MoE workload distribution contract."""
     source = os.environ if env is None else env
-    return str(source.get("AIC_WORKLOAD_DISTRIBUTION", ENV_DEFAULTS["AIC_WORKLOAD_DISTRIBUTION"]))
+    return str(
+        source.get(
+            "AIC_WORKLOAD_DISTRIBUTION",
+            ENV_DEFAULTS["AIC_WORKLOAD_DISTRIBUTION"],
+        )
+    )
 
+
+def expected_aic_strict_workload_distribution(env: dict | None = None) -> bool:
+    """Return whether AIC MoE distribution fallback must be rejected."""
+    source = os.environ if env is None else env
+    return str(
+        source.get(
+            "AIC_STRICT_WORKLOAD_DISTRIBUTION",
+            ENV_DEFAULTS["AIC_STRICT_WORKLOAD_DISTRIBUTION"],
+        )
+    ).strip().lower() in {"1", "true", "yes", "on"}
 
 SCENARIOS = {
     "a": {"input_len": 32768, "output_len": 128, "prefix_len": 0, "name": "Long Input, Short Output (No Prefix)"},
     "b": {"input_len": 32768, "output_len": 128, "prefix_len": 29491, "name": "Long Input, Short Output (90% Prefix)"},
+    "b_mixed": {
+        "input_len": 32768,
+        "output_len": 128,
+        "prefix_len": 29491,
+        "name": "Long Input, Short Output (90% Prefix, Multi-Group Mixed)",
+        "workload_kind": "generated_shared_prefix",
+    },
     "c": {"input_len": 512, "output_len": 128, "prefix_len": 0, "name": "Short Input, Short Output (No Prefix)"},
     "d": {"input_len": 512, "output_len": 1024, "prefix_len": 0, "name": "Short Input, Long Output (No Prefix)"}
 }
+
+
+def apply_scenario_env_overrides(scenarios: dict, environ: dict) -> None:
+    fields = {
+        "INPUT_LEN": "input_len",
+        "OUTPUT_LEN": "output_len",
+        "PREFIX_LEN": "prefix_len",
+    }
+    for scenario_key, scenario in scenarios.items():
+        for suffix, field in fields.items():
+            value = environ.get(f"SCENARIO_{scenario_key.upper()}_{suffix}")
+            if value not in (None, ""):
+                scenario[field] = int(value)
+        if scenario["input_len"] <= 0 or scenario["output_len"] <= 0:
+            raise ValueError(f"Scenario {scenario_key} input/output lengths must be positive")
+        if not 0 <= scenario["prefix_len"] < scenario["input_len"]:
+            raise ValueError(
+                f"Scenario {scenario_key} prefix_len={scenario['prefix_len']} must be "
+                f"in [0, input_len={scenario['input_len']})"
+            )
+
+
+apply_scenario_env_overrides(SCENARIOS, os.environ)
+
+
+def is_generated_shared_prefix_scenario(scenario_key: str) -> bool:
+    return SCENARIOS[scenario_key].get("workload_kind") == "generated_shared_prefix"
+
+
+def gsp_session_group_uniqueness_failed(diagnostics: dict) -> bool:
+    """Fail only when group uniqueness is an explicit workload contract."""
+    return bool(diagnostics.get("session_group_uniqueness_required")) and (
+        diagnostics.get("session_group_uniqueness_passed") is False
+    )
+
+
+def expected_round_robin_dispatch(manifest: dict) -> list[tuple[int, int]]:
+    """Build the canonical dispatch order, including nonuniform group sizes."""
+    num_groups = int(manifest.get("num_groups") or 0)
+    prompts_per_group = int(manifest.get("prompts_per_group") or 0)
+    manifest_group_sizes = manifest.get("group_sizes")
+    if manifest_group_sizes is None:
+        group_sizes = [prompts_per_group] * num_groups
+    elif (
+        isinstance(manifest_group_sizes, list)
+        and len(manifest_group_sizes) == num_groups
+    ):
+        group_sizes = [int(size) for size in manifest_group_sizes]
+    else:
+        raise ValueError("manifest group_sizes does not match num_groups")
+    if any(size <= 0 or size > prompts_per_group for size in group_sizes):
+        raise ValueError("manifest group_sizes contains an invalid group size")
+    return [
+        (group_id, occurrence_id)
+        for occurrence_id in range(prompts_per_group)
+        for group_id, group_size in enumerate(group_sizes)
+        if occurrence_id < group_size
+    ]
+
+
+def generated_shared_prefix_shape(
+    scenario_key: str,
+    method_key: str,
+    point_val: int,
+) -> tuple[int, int, int]:
+    """Return (num_prompts, num_groups, prompts_per_group) for canonical GSP."""
+    if not is_generated_shared_prefix_scenario(scenario_key):
+        raise ValueError(f"Scenario {scenario_key!r} is not a generated shared-prefix workload")
+    if method_key == "single_batch":
+        num_prompts = int(point_val)
+        if num_prompts <= 0:
+            raise ValueError("single-batch point must be positive")
+        max_groups = int(
+            os.environ.get(
+                "GSP_SINGLE_BATCH_MAX_NUM_GROUPS",
+                ENV_DEFAULTS["GSP_SINGLE_BATCH_MAX_NUM_GROUPS"],
+            )
+        )
+        min_independent_ratio = float(
+            os.environ.get(
+                "GSP_SINGLE_BATCH_MIN_INDEPENDENT_PREFIX_RATIO",
+                ENV_DEFAULTS[
+                    "GSP_SINGLE_BATCH_MIN_INDEPENDENT_PREFIX_RATIO"
+                ],
+            )
+        )
+        if max_groups <= 0:
+            raise ValueError("GSP_SINGLE_BATCH_MAX_NUM_GROUPS must be positive")
+        if not 0 < min_independent_ratio <= 1:
+            raise ValueError(
+                "GSP_SINGLE_BATCH_MIN_INDEPENDENT_PREFIX_RATIO must be in (0, 1]"
+            )
+        num_groups = min(num_prompts, max_groups)
+        if num_groups / num_prompts < min_independent_ratio:
+            raise ValueError(
+                "single-batch independent prefix ratio is below the configured "
+                f"minimum: {num_groups}/{num_prompts} < {min_independent_ratio}"
+            )
+        return num_prompts, num_groups, math.ceil(num_prompts / num_groups)
+    if method_key == "rps":
+        num_prompts = int(
+            os.environ.get(
+                "GSP_RPS_NUM_PROMPTS", ENV_DEFAULTS["GSP_RPS_NUM_PROMPTS"]
+            )
+        )
+        num_groups = int(
+            os.environ.get(
+                "GSP_RPS_NUM_GROUPS", ENV_DEFAULTS["GSP_RPS_NUM_GROUPS"]
+            )
+        )
+        if num_prompts <= 0 or num_groups <= 0:
+            raise ValueError("RPS generated-prefix prompt/group counts must be positive")
+        if num_groups > num_prompts:
+            raise ValueError("GSP_RPS_NUM_GROUPS must not exceed GSP_RPS_NUM_PROMPTS")
+        return num_prompts, num_groups, math.ceil(num_prompts / num_groups)
+    raise ValueError(f"Unsupported method for generated shared-prefix workload: {method_key}")
+
+
+def workload_manifest_path(workload_path: Path) -> Path:
+    return workload_path.with_suffix(".manifest.json")
+
+
+def workload_sha256(workload_path: Path) -> str | None:
+    manifest = _load_json_file(workload_manifest_path(workload_path))
+    value = (manifest or {}).get("workload_sha256")
+    if not value or not workload_path.is_file():
+        return None
+    digest = hashlib.sha256(workload_path.read_bytes()).hexdigest()
+    return digest if digest == str(value) else None
+
+
+def workload_manifest_matches_env(workload_path: Path, env: dict | None) -> bool:
+    if env is None:
+        return True
+    manifest = _load_json_file(workload_manifest_path(workload_path)) or {}
+    expected = {
+        "order_policy": env.get("GSP_ORDER_POLICY"),
+        "num_groups": env.get("GSP_NUM_GROUPS"),
+        "prompts_per_group": env.get("GSP_PROMPTS_PER_GROUP"),
+        "content_seed": env.get("GSP_CONTENT_SEED"),
+        "order_seed": env.get("GSP_ORDER_SEED"),
+        "arrival_seed": env.get("GSP_ARRIVAL_SEED"),
+        "input_length": env.get("GENERATE_INPUT_LEN"),
+        "output_length": env.get("GENERATE_OUTPUT_LEN"),
+        "shared_prefix_length": env.get("GENERATE_SHARED_PREFIX_LEN"),
+        "session_prefix_prewarm": env.get("GSP_SESSION_PREFIX_PREWARM"),
+    }
+    for key, expected_value in expected.items():
+        if expected_value not in (None, "") and str(manifest.get(key)) != str(
+            expected_value
+        ):
+            if key != "session_prefix_prewarm" or bool(
+                manifest.get(key)
+            ) != (str(expected_value).lower() not in {"0", "false", "no", "off"}):
+                return False
+    request_rate = str(env.get("REQUEST_RATE", "") or "").lower()
+    if request_rate:
+        manifest_rate = str(manifest.get("request_rate", "")).lower()
+        if request_rate == "inf":
+            if manifest_rate != "inf":
+                return False
+        elif not math.isclose(float(manifest_rate), float(request_rate)):
+            return False
+    return True
 
 METHODS = {
     "single_batch": {
@@ -123,6 +339,25 @@ METHODS = {
     }
 }
 
+
+def build_runtime_env(environ: dict | None = None) -> dict:
+    """Resolve sweep defaults while keeping model shape overrides coherent."""
+    overrides = os.environ if environ is None else environ
+    env = dict(ENV_DEFAULTS)
+    env.update(overrides)
+    if "MODEL_DIR" not in overrides and (
+        "NUM_LAYERS" in overrides or "MAX_POSITION_EMBEDDINGS" in overrides
+    ):
+        model_name = Path(env["MODEL_SRC"]).name
+        env["MODEL_DIR"] = str(
+            Path(env["MODEL_CACHE_ROOT"])
+            / (
+                f"{model_name}_layers{env['NUM_LAYERS']}_"
+                f"maxpos{env['MAX_POSITION_EMBEDDINGS']}"
+            )
+        )
+    return env
+
 METRIC_KEYS = ["mean_ttft_ms", "mean_tpot_ms", "mean_itl_ms", "mean_e2e_latency_ms", "input_throughput"]
 METRIC_LABELS = {
     "mean_ttft_ms": "Mean TTFT (ms)",
@@ -131,6 +366,650 @@ METRIC_LABELS = {
     "mean_e2e_latency_ms": "Mean E2E (ms)",
     "input_throughput": "Input Throughput (tok/s)"
 }
+
+POINT_WORKLOAD_CONTENT_OVERRIDES: dict[str, dict[str, str]] = {}
+WORKLOAD_TEXT_RETRY_EXIT_CODE = 86
+WORKLOAD_TEXT_STATE_FILENAME = "workload_text_validation.json"
+WORKLOAD_TEXT_GUARD_POLICY = "first_token_strict.v1"
+WORKLOAD_TEXT_CANDIDATE_CACHE_SCHEMA = "hisim_workload_text_candidate_cache.v1"
+WORKLOAD_TEXT_CANDIDATE_FINGERPRINT_SCHEMA = (
+    "hisim_workload_text_candidate_fingerprint.v1"
+)
+_WORKLOAD_TEXT_FILE_SHA_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _truthy(value: object) -> bool:
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def workload_text_validation_applicable(
+    env: dict, *, phase: str | None = None
+) -> bool:
+    stream_name = "RAW_SGLANG_STREAM" if phase == "raw" else "ACTUAL_SGLANG_STREAM"
+    return _truthy(env.get("WORKLOAD_TEXT_VALIDATION", "1")) and str(
+        env.get("WORKLOAD_MODE", "")
+    ) in {"bench", "bench_serving"} and _truthy(env.get(stream_name, "1"))
+
+
+def workload_content_parameter(env: dict) -> str:
+    if str(env.get("CANONICAL_WORKLOAD_PATH", "") or "").strip():
+        return "GSP_CONTENT_SEED"
+    return "GENERATE_TOKEN_BASE"
+
+
+def workload_text_state_path(run_root: Path) -> Path:
+    return run_root / WORKLOAD_TEXT_STATE_FILENAME
+
+
+def workload_text_candidate_cache_enabled(env: dict) -> bool:
+    return _truthy(env.get("WORKLOAD_TEXT_CANDIDATE_CACHE", "1"))
+
+
+def workload_text_candidate_cache_dir(env: dict) -> Path:
+    configured = str(env.get("WORKLOAD_TEXT_CANDIDATE_CACHE_DIR", "") or "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    xdg_cache_home = str(env.get("XDG_CACHE_HOME", "") or "").strip()
+    cache_home = Path(xdg_cache_home).expanduser() if xdg_cache_home else Path.home() / ".cache"
+    return cache_home / "hisim" / "workload_text_candidates" / "v1"
+
+
+def _stable_file_sha256(path: Path) -> str | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    key = (str(path.resolve()), int(stat.st_mtime_ns), int(stat.st_size))
+    cached = _WORKLOAD_TEXT_FILE_SHA_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+    _WORKLOAD_TEXT_FILE_SHA_CACHE[key] = digest
+    return digest
+
+
+def _git_head_revision(root: Path) -> str | None:
+    git_dir = root / ".git"
+    if git_dir.is_file():
+        try:
+            marker = git_dir.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        if not marker.startswith("gitdir:"):
+            return None
+        git_dir = (root / marker.split(":", 1)[1].strip()).resolve()
+    if not git_dir.is_dir():
+        return None
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not head.startswith("ref:"):
+        return head or None
+    ref_name = head.split(":", 1)[1].strip()
+    ref_path = git_dir / ref_name
+    try:
+        return ref_path.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        pass
+    try:
+        packed_refs = (git_dir / "packed-refs").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in packed_refs.splitlines():
+        if not line or line.startswith(("#", "^")):
+            continue
+        revision, _, packed_ref_name = line.partition(" ")
+        if packed_ref_name == ref_name:
+            return revision or None
+    return None
+
+
+def _path_file_fingerprints(root: Path, relative_paths: tuple[str, ...]) -> dict:
+    return {
+        relative_path: _stable_file_sha256(root / relative_path)
+        for relative_path in relative_paths
+    }
+
+
+def workload_text_candidate_fingerprint_payload(run_root: Path, env: dict) -> dict:
+    model_dir = Path(str(env.get("MODEL_DIR", ""))).expanduser()
+    sglang_root = Path(str(env.get("SGLANG_ROOT", ""))).expanduser()
+    workload_fields = (
+        "WORKLOAD_MODE",
+        "NUM_PROMPTS",
+        "REQUEST_RATE",
+        "GENERATE_INPUT_LEN",
+        "GENERATE_OUTPUT_LEN",
+        "GENERATE_SHARED_PREFIX_LEN",
+        "BENCH_REQUEST_ID_PREFIX",
+        "BENCH_SEED",
+        "RANDOM_RANGE_RATIO",
+        "GSP_ORDER_POLICY",
+        "GSP_NUM_GROUPS",
+        "GSP_PROMPTS_PER_GROUP",
+        "GSP_ORDER_SEED",
+        "GSP_ARRIVAL_SEED",
+        "GSP_SESSION_PREFIX_PREWARM",
+    )
+    runtime_fields = (
+        "NUM_LAYERS",
+        "MAX_POSITION_EMBEDDINGS",
+        "TP_SIZE",
+        "EP_SIZE",
+        "DP_SIZE",
+        "LOAD_FORMAT",
+        "DISABLE_OVERLAP_SCHEDULE",
+        "DISABLE_CUDA_GRAPH",
+        "CUDA_GRAPH_MAX_BS",
+        "CHUNKED_PREFILL_SIZE",
+        "MAX_TOTAL_TOKENS",
+        "MEM_FRACTION_STATIC",
+        "SGLANG_ATTENTION_BACKEND",
+        "SGLANG_KV_CACHE_DTYPE",
+        "SGLANG_EP_DISPATCH_ALGORITHM",
+        "SGLANG_DISABLE_SHARED_EXPERTS_FUSION",
+        "SGLANG_MOE_A2A_BACKEND",
+        "SGLANG_MOE_RUNNER_BACKEND",
+        "SGLANG_ENABLE_JIT_DEEPGEMM",
+        "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM",
+        "SGLANG_RANDOM_SEED",
+    )
+    return {
+        "schema": WORKLOAD_TEXT_CANDIDATE_FINGERPRINT_SCHEMA,
+        "guard_policy": WORKLOAD_TEXT_GUARD_POLICY,
+        "point": run_root.name,
+        "content_parameter": workload_content_parameter(env),
+        "workload": {field: str(env.get(field, "")) for field in workload_fields},
+        "runtime": {field: str(env.get(field, "")) for field in runtime_fields},
+        "model": {
+            "path": str(model_dir.resolve()),
+            "files": _path_file_fingerprints(
+                model_dir,
+                (
+                    "config.json",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "special_tokens_map.json",
+                    "generation_config.json",
+                ),
+            ),
+        },
+        "sglang": {
+            "path": str(sglang_root.resolve()),
+            "revision": _git_head_revision(sglang_root),
+            "files": _path_file_fingerprints(
+                sglang_root,
+                (
+                    "python/sglang/version.py",
+                    "python/sglang/srt/managers/detokenizer_manager.py",
+                    "python/sglang/srt/managers/tokenizer_manager.py",
+                    "python/sglang/srt/sampling/sampling_params.py",
+                ),
+            ),
+        },
+    }
+
+
+def workload_text_candidate_fingerprint(run_root: Path, env: dict) -> tuple[str, dict]:
+    payload = workload_text_candidate_fingerprint_payload(run_root, env)
+    serialized = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(serialized).hexdigest(), payload
+
+
+def workload_text_candidate_cache_path(run_root: Path, env: dict) -> Path:
+    fingerprint, _ = workload_text_candidate_fingerprint(run_root, env)
+    return workload_text_candidate_cache_dir(env) / f"{fingerprint}.json"
+
+
+def _load_workload_text_candidate_cache(run_root: Path, env: dict) -> dict | None:
+    if not workload_text_candidate_cache_enabled(env):
+        return None
+    fingerprint, payload = workload_text_candidate_fingerprint(run_root, env)
+    cache = _load_json_file(
+        workload_text_candidate_cache_dir(env) / f"{fingerprint}.json"
+    )
+    if (
+        not cache
+        or cache.get("schema") != WORKLOAD_TEXT_CANDIDATE_CACHE_SCHEMA
+        or cache.get("fingerprint") != fingerprint
+        or cache.get("fingerprint_payload") != payload
+    ):
+        return None
+    return cache
+
+
+def _select_cached_workload_text_candidate(
+    run_root: Path, env: dict
+) -> dict | None:
+    cache = _load_workload_text_candidate_cache(run_root, env)
+    if not cache:
+        return None
+    parameter = workload_content_parameter(env)
+    candidates = [
+        candidate
+        for candidate in cache.get("candidates") or []
+        if isinstance(candidate, dict)
+        and candidate.get("content_parameter") == parameter
+        and candidate.get("content_value") not in (None, "")
+        and (candidate.get("raw_passed") or candidate.get("actual_passed"))
+    ]
+    if not candidates:
+        return None
+    return max(
+        candidates,
+        key=lambda candidate: (
+            bool(candidate.get("actual_passed")),
+            bool(candidate.get("raw_passed")),
+            float(candidate.get("updated_at_unix") or 0.0),
+        ),
+    )
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(
+        f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp"
+    )
+    try:
+        temporary.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temporary, path)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _update_workload_text_candidate_cache(
+    run_root: Path, env: dict, *, phase: str, guard: dict
+) -> None:
+    if not workload_text_candidate_cache_enabled(env) or not guard.get("passed"):
+        return
+    parameter = workload_content_parameter(env)
+    content_value = str(env.get(parameter, ""))
+    if (
+        guard.get("phase") != phase
+        or guard.get("content_parameter") != parameter
+        or str(guard.get("content_value")) != content_value
+        or int(guard.get("expected_request_count") or -1)
+        != int(env.get("NUM_PROMPTS", "0"))
+        or not guard.get("dataset_sha256")
+        or not guard.get("shape_sha256")
+    ):
+        return
+    fingerprint, payload = workload_text_candidate_fingerprint(run_root, env)
+    cache_path = workload_text_candidate_cache_dir(env) / f"{fingerprint}.json"
+    cache = _load_json_file(cache_path) or {}
+    if (
+        cache.get("schema") != WORKLOAD_TEXT_CANDIDATE_CACHE_SCHEMA
+        or cache.get("fingerprint") != fingerprint
+        or cache.get("fingerprint_payload") != payload
+    ):
+        cache = {
+            "schema": WORKLOAD_TEXT_CANDIDATE_CACHE_SCHEMA,
+            "fingerprint": fingerprint,
+            "fingerprint_payload": payload,
+            "candidates": [],
+        }
+    candidates = [
+        dict(candidate)
+        for candidate in cache.get("candidates") or []
+        if isinstance(candidate, dict)
+    ]
+    candidate = next(
+        (
+            item
+            for item in candidates
+            if item.get("content_parameter") == parameter
+            and str(item.get("content_value")) == content_value
+        ),
+        None,
+    )
+    if candidate is None:
+        candidate = {
+            "content_parameter": parameter,
+            "content_value": content_value,
+            "raw_passed": False,
+            "actual_passed": False,
+        }
+        candidates.append(candidate)
+    candidate[f"{phase}_passed"] = True
+    candidate[f"{phase}_passed_at_unix"] = time.time()
+    candidate["dataset_sha256"] = guard.get("dataset_sha256")
+    candidate["shape_sha256"] = guard.get("shape_sha256")
+    candidate["warning_reasons"] = list(guard.get("warning_reasons") or [])
+    candidate["source_point"] = run_root.name
+    candidate["updated_at_unix"] = time.time()
+    cache["candidates"] = candidates
+    cache["updated_at_unix"] = time.time()
+    _atomic_write_json(cache_path, cache)
+
+
+def _matching_workload_text_state(run_root: Path, env: dict) -> dict | None:
+    state = _load_json_file(workload_text_state_path(run_root))
+    if not state or state.get("schema") != "hisim_workload_text_validation.v1":
+        return None
+    parameter = workload_content_parameter(env)
+    base_value = str(
+        env.get("WORKLOAD_CONTENT_BASE_VALUE", env.get(parameter, ""))
+    )
+    if (
+        state.get("content_parameter") != parameter
+        or str(state.get("base_content_value")) != base_value
+    ):
+        return None
+    return state
+
+
+def _write_workload_text_state(run_root: Path, state: dict) -> None:
+    run_root.mkdir(parents=True, exist_ok=True)
+    workload_text_state_path(run_root).write_text(
+        json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _set_point_workload_content_override(
+    run_root: Path,
+    env: dict,
+    *,
+    content_value: str,
+    expected_shape_sha256: str = "",
+    candidate_source: str = "",
+    candidate_cache_fingerprint: str = "",
+) -> None:
+    parameter = workload_content_parameter(env)
+    POINT_WORKLOAD_CONTENT_OVERRIDES[str(run_root)] = {
+        "content_parameter": parameter,
+        "content_value": str(content_value),
+        "base_content_value": str(
+            env.get("WORKLOAD_CONTENT_BASE_VALUE", env.get(parameter, ""))
+        ),
+        "expected_shape_sha256": str(expected_shape_sha256 or ""),
+        "candidate_source": str(candidate_source or "point_override"),
+        "candidate_cache_fingerprint": str(candidate_cache_fingerprint or ""),
+    }
+
+
+def apply_point_workload_content_override(run_root: Path, env: dict) -> None:
+    parameter = workload_content_parameter(env)
+    base_value = str(env.get(parameter, ""))
+    env["WORKLOAD_CONTENT_PARAMETER"] = parameter
+    env["WORKLOAD_CONTENT_BASE_VALUE"] = base_value
+
+    override = POINT_WORKLOAD_CONTENT_OVERRIDES.get(str(run_root))
+    if override and (
+        override.get("content_parameter") != parameter
+        or str(override.get("base_content_value")) != base_value
+    ):
+        POINT_WORKLOAD_CONTENT_OVERRIDES.pop(str(run_root), None)
+        override = None
+
+    if override is None:
+        state = _matching_workload_text_state(run_root, env)
+        if state:
+            content_value = state.get("current_content_value") or state.get(
+                "selected_content_value"
+            )
+            if content_value not in (None, ""):
+                override = {
+                    "content_parameter": parameter,
+                    "content_value": str(content_value),
+                    "base_content_value": base_value,
+                    "expected_shape_sha256": str(
+                        state.get("expected_shape_sha256") or ""
+                    ),
+                    "candidate_source": "point_state",
+                    "candidate_cache_fingerprint": str(
+                        state.get("candidate_cache_fingerprint") or ""
+                    ),
+                }
+                POINT_WORKLOAD_CONTENT_OVERRIDES[str(run_root)] = override
+
+    if override is None:
+        cached_candidate = _select_cached_workload_text_candidate(run_root, env)
+        if cached_candidate:
+            fingerprint, _ = workload_text_candidate_fingerprint(run_root, env)
+            override = {
+                "content_parameter": parameter,
+                "content_value": str(cached_candidate["content_value"]),
+                "base_content_value": base_value,
+                "expected_shape_sha256": str(
+                    cached_candidate.get("shape_sha256") or ""
+                ),
+                "candidate_source": "fingerprint_cache",
+                "candidate_cache_fingerprint": fingerprint,
+            }
+            POINT_WORKLOAD_CONTENT_OVERRIDES[str(run_root)] = override
+            print(
+                f"[sweeps] Using cached stream-text candidate for {run_root.name}: "
+                f"{parameter}={override['content_value']} "
+                f"(actual_passed={bool(cached_candidate.get('actual_passed'))}, "
+                f"raw_passed={bool(cached_candidate.get('raw_passed'))}, "
+                f"fingerprint={fingerprint[:12]})."
+            )
+
+    if override:
+        env[parameter] = str(override["content_value"])
+        env["WORKLOAD_EXPECTED_SHAPE_SHA256"] = str(
+            override.get("expected_shape_sha256") or ""
+        )
+        env["WORKLOAD_TEXT_CANDIDATE_SOURCE"] = str(
+            override.get("candidate_source") or "point_override"
+        )
+        env["WORKLOAD_TEXT_CANDIDATE_CACHE_FINGERPRINT"] = str(
+            override.get("candidate_cache_fingerprint") or ""
+        )
+
+
+def workload_text_guard_path(run_root: Path, phase: str) -> Path:
+    if phase not in {"raw", "actual"}:
+        raise ValueError(f"Unsupported workload text guard phase: {phase}")
+    subdir = "raw_sglang" if phase == "raw" else "actual"
+    return run_root / subdir / "workload_text_guard.json"
+
+
+def workload_text_guard_matches(run_root: Path, phase: str, env: dict) -> bool:
+    if not workload_text_validation_applicable(env, phase=phase):
+        return True
+    guard = _load_json_file(workload_text_guard_path(run_root, phase))
+    if not guard or not guard.get("passed"):
+        return False
+    parameter = workload_content_parameter(env)
+    if (
+        guard.get("phase") != phase
+        or guard.get("content_parameter") != parameter
+        or str(guard.get("content_value")) != str(env.get(parameter, ""))
+        or int(guard.get("expected_request_count") or -1)
+        != int(env.get("NUM_PROMPTS", "0"))
+    ):
+        return False
+    dataset_path = Path(str(env.get("BENCH_DATASET_PATH", "")))
+    if not dataset_path.is_file():
+        return False
+    if guard.get("dataset_sha256") != hashlib.sha256(
+        dataset_path.read_bytes()
+    ).hexdigest():
+        return False
+    expected_shape = str(env.get("WORKLOAD_EXPECTED_SHAPE_SHA256", "") or "")
+    if expected_shape and guard.get("shape_sha256") != expected_shape:
+        return False
+    return True
+
+
+def record_workload_text_guard(
+    run_root: Path,
+    phase: str,
+    env: dict,
+    *,
+    returncode: int,
+) -> dict | None:
+    if not workload_text_validation_applicable(env, phase=phase):
+        return None
+    guard = _load_json_file(workload_text_guard_path(run_root, phase))
+    if not guard:
+        return None
+
+    parameter = workload_content_parameter(env)
+    content_value = str(env.get(parameter, ""))
+    base_value = str(
+        env.get("WORKLOAD_CONTENT_BASE_VALUE", env.get(parameter, ""))
+    )
+    state = _matching_workload_text_state(run_root, env) or {
+        "schema": "hisim_workload_text_validation.v1",
+        "scenario": run_root.name,
+        "content_parameter": parameter,
+        "base_content_value": base_value,
+        "candidate_values": [],
+        "attempts": [],
+    }
+    candidate_values = [str(value) for value in state.get("candidate_values") or []]
+    if content_value not in candidate_values:
+        candidate_values.append(content_value)
+    state["candidate_values"] = candidate_values
+
+    shape_sha256 = str(guard.get("shape_sha256") or "")
+    expected_shape = str(state.get("expected_shape_sha256") or "")
+    if not expected_shape and shape_sha256:
+        expected_shape = shape_sha256
+        state["expected_shape_sha256"] = expected_shape
+
+    state["attempts"].append(
+        {
+            "attempt_index": candidate_values.index(content_value) + 1,
+            "phase": phase,
+            "content_parameter": parameter,
+            "content_value": content_value,
+            "returncode": int(returncode),
+            "guard": guard,
+        }
+    )
+    state["current_content_value"] = content_value
+    state["candidate_source"] = str(
+        env.get("WORKLOAD_TEXT_CANDIDATE_SOURCE", "generated_sequence")
+    )
+    state["candidate_cache_fingerprint"] = str(
+        env.get("WORKLOAD_TEXT_CANDIDATE_CACHE_FINGERPRINT", "")
+    )
+    state["last_phase"] = phase
+    state["last_passed"] = bool(guard.get("passed"))
+    state["updated_at_unix"] = time.time()
+    if guard.get("passed"):
+        state["selected_content_value"] = content_value
+    elif guard.get("retryable"):
+        state["selected_content_value"] = None
+    _write_workload_text_state(run_root, state)
+    _update_workload_text_candidate_cache(
+        run_root,
+        env,
+        phase=phase,
+        guard=guard,
+    )
+    _set_point_workload_content_override(
+        run_root,
+        env,
+        content_value=content_value,
+        expected_shape_sha256=expected_shape,
+        candidate_source="validated_guard",
+        candidate_cache_fingerprint=str(
+            env.get("WORKLOAD_TEXT_CANDIDATE_CACHE_FINGERPRINT", "")
+        ),
+    )
+    return guard
+
+
+def record_pipeline_workload_text_guards(
+    run_root: Path, env: dict, *, returncode: int
+) -> list[tuple[str, dict]]:
+    recorded: list[tuple[str, dict]] = []
+    parameter = workload_content_parameter(env)
+    content_value = str(env.get(parameter, ""))
+    for phase in ("actual", "raw"):
+        guard = _load_json_file(workload_text_guard_path(run_root, phase))
+        if not guard:
+            continue
+        if (
+            guard.get("content_parameter") != parameter
+            or str(guard.get("content_value")) != content_value
+        ):
+            continue
+        if returncode == WORKLOAD_TEXT_RETRY_EXIT_CODE and guard.get("passed"):
+            continue
+        if returncode == 0 and phase == "raw" and recorded:
+            continue
+        saved = record_workload_text_guard(
+            run_root, phase, env, returncode=returncode
+        )
+        if saved:
+            recorded.append((phase, saved))
+    return recorded
+
+
+def advance_workload_content_candidate(run_root: Path, env: dict) -> bool:
+    state = _matching_workload_text_state(run_root, env)
+    if not state:
+        print(f"[sweeps] Cannot advance workload content without guard state: {run_root}")
+        return False
+    max_attempts = int(env.get("WORKLOAD_TEXT_VALIDATION_MAX_ATTEMPTS", "8"))
+    candidate_values = [str(value) for value in state.get("candidate_values") or []]
+    if max_attempts <= 0 or len(candidate_values) >= max_attempts:
+        print(
+            f"[sweeps] Workload text validation exhausted {len(candidate_values)}/"
+            f"{max_attempts} candidates for {run_root.name}."
+        )
+        return False
+
+    parameter = workload_content_parameter(env)
+    step_name = (
+        "WORKLOAD_CONTENT_SEED_STEP"
+        if parameter == "GSP_CONTENT_SEED"
+        else "WORKLOAD_TOKEN_BASE_STEP"
+    )
+    try:
+        step = int(env.get(step_name, "1"))
+        current = int(env.get(parameter, "0"))
+    except (TypeError, ValueError):
+        print(
+            f"[sweeps] Invalid workload content retry values: "
+            f"{parameter}={env.get(parameter)!r}, {step_name}={env.get(step_name)!r}"
+        )
+        return False
+    if step <= 0:
+        print(f"[sweeps] {step_name} must be positive, got {step}.")
+        return False
+    next_value = str(current + step)
+    while next_value in candidate_values:
+        next_value = str(int(next_value) + step)
+
+    state["current_content_value"] = next_value
+    state["selected_content_value"] = None
+    state["last_advance_reason"] = "retryable_stream_text_validation_failure"
+    state["updated_at_unix"] = time.time()
+    _write_workload_text_state(run_root, state)
+    _set_point_workload_content_override(
+        run_root,
+        env,
+        content_value=next_value,
+        expected_shape_sha256=str(state.get("expected_shape_sha256") or ""),
+        candidate_source="retry_sequence",
+        candidate_cache_fingerprint=str(
+            state.get("candidate_cache_fingerprint") or ""
+        ),
+    )
+    print(
+        f"[sweeps] Retrying {run_root.name} with {parameter}={next_value}; "
+        f"shape_sha256={state.get('expected_shape_sha256')}."
+    )
+    return True
 
 def selected_mape_filename(mape_use_raw: bool) -> str:
     return "raw_hisim_client_mape.json" if mape_use_raw else "actual_hisim_client_mape.json"
@@ -211,6 +1090,23 @@ def _load_latest_jsonl_row(path: Path) -> dict | None:
     except Exception:
         return None
     return latest
+
+
+def _load_jsonl_rows(path: Path) -> list[dict]:
+    rows: list[dict] = []
+    if not path.is_file():
+        return rows
+    try:
+        with path.open("r", encoding="utf-8") as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                value = json.loads(line)
+                if isinstance(value, dict):
+                    rows.append(value)
+    except (OSError, ValueError):
+        return []
+    return rows
 
 
 def _load_json_file(path: Path) -> dict | None:
@@ -298,7 +1194,43 @@ def materialize_raw_from_acc_bench(run_root: Path, *, force: bool = False) -> bo
             )
             or 0
         ),
+        "tp_size": int(os.environ.get("TP_SIZE", ENV_DEFAULTS["TP_SIZE"])),
+        "ep_size": int(os.environ.get("EP_SIZE", ENV_DEFAULTS["EP_SIZE"])),
+        "dp_size": int(os.environ.get("DP_SIZE", ENV_DEFAULTS["DP_SIZE"])),
+        "sglang_moe_a2a_backend": os.environ.get(
+            "SGLANG_MOE_A2A_BACKEND", ENV_DEFAULTS["SGLANG_MOE_A2A_BACKEND"]
+        ),
+        "sglang_moe_runner_backend": os.environ.get(
+            "SGLANG_MOE_RUNNER_BACKEND", ENV_DEFAULTS["SGLANG_MOE_RUNNER_BACKEND"]
+        ),
     }
+    canonical_path = run_root / "bench_serving_dataset.jsonl"
+    canonical_manifest = _load_json_file(workload_manifest_path(canonical_path)) or {}
+    if canonical_manifest:
+        event.update(
+            {
+                "canonical_workload_path": str(canonical_path),
+                "workload_sha256": canonical_manifest.get("workload_sha256"),
+                "workload_content_sha256": canonical_manifest.get("content_sha256"),
+                "workload_arrival_base_sha256": canonical_manifest.get(
+                    "arrival_base_sha256"
+                ),
+                "gsp_order_policy": canonical_manifest.get("order_policy"),
+                "gsp_num_groups": canonical_manifest.get("num_groups"),
+                "gsp_prompts_per_group": canonical_manifest.get(
+                    "prompts_per_group"
+                ),
+                "gsp_session_prefix_prewarm": bool(
+                    canonical_manifest.get("session_prefix_prewarm", False)
+                ),
+                "gsp_session_prefix_warmup_request_count": int(
+                    canonical_manifest.get(
+                        "session_prefix_warmup_request_count", 0
+                    )
+                    or 0
+                ),
+            }
+        )
     raw_events_path.write_text(
         json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -384,6 +1316,8 @@ def raw_lead_available(
     input_len: int,
     output_len: int,
     num_prompts: int,
+    workload_path: Path | None = None,
+    workload_env: dict | None = None,
 ) -> bool:
     if not raw_baseline_available_for_method(run_root, method_key):
         return False
@@ -392,6 +1326,8 @@ def raw_lead_available(
         input_len=input_len,
         output_len=output_len,
         num_prompts=num_prompts,
+        workload_path=workload_path,
+        workload_env=workload_env,
     )
     if metrics_path is None:
         return False
@@ -409,8 +1345,7 @@ def build_point_workload_env(
     method = METHODS[method_key]
     run_root = COMPARE_ROOT / f"sweep_{scenario_key}_{method_key}_point_{point_val}"
 
-    env = dict(ENV_DEFAULTS)
-    env.update(os.environ)
+    env = build_runtime_env()
     env["RUN_ROOT"] = str(run_root)
     env["RAW_DIR"] = str(run_root / "raw_sglang")
     env["WORKLOAD_MODE"] = method["workload_mode"]
@@ -419,8 +1354,45 @@ def build_point_workload_env(
     env["GENERATE_SHARED_PREFIX_LEN"] = str(scenario["prefix_len"])
     env["BENCH_DATASET_PATH"] = str(run_root / "bench_serving_dataset.jsonl")
 
+    if is_generated_shared_prefix_scenario(scenario_key):
+        num_prompts, num_groups, prompts_per_group = generated_shared_prefix_shape(
+            scenario_key, method_key, point_val
+        )
+        if method_key == "single_batch":
+            session_prefix_prewarm = True
+            order_policy = "mixed"
+        else:
+            session_prefix_prewarm = str(
+                os.environ.get(
+                    "GSP_SESSION_PREFIX_PREWARM",
+                    "1",
+                )
+            ).strip().lower() in {"1", "true", "yes", "on"}
+            order_policy = os.environ.get(
+                "GSP_ORDER_POLICY", ENV_DEFAULTS["GSP_ORDER_POLICY"]
+            )
+        if order_policy == "legacy":
+            num_groups = 1
+            prompts_per_group = num_prompts
+        env["CANONICAL_WORKLOAD_PATH"] = env["BENCH_DATASET_PATH"]
+        env["GSP_ORDER_POLICY"] = order_policy
+        env["GSP_NUM_GROUPS"] = str(num_groups)
+        env["GSP_PROMPTS_PER_GROUP"] = str(prompts_per_group)
+        env["GSP_CONTENT_SEED"] = os.environ.get("GSP_CONTENT_SEED", "11")
+        env["GSP_ORDER_SEED"] = os.environ.get("GSP_ORDER_SEED", "11")
+        env["GSP_ARRIVAL_SEED"] = os.environ.get("GSP_ARRIVAL_SEED", "11")
+        env["GSP_SESSION_PREFIX_PREWARM"] = (
+            "1" if session_prefix_prewarm else "0"
+        )
+        env["ACC_BENCH_FLUSH_CACHE"] = "1"
+    else:
+        # Session-prefix prewarm is a canonical GSP-only contract.  Do not let
+        # a global environment override leak into legacy/non-prefix scenarios.
+        env["GSP_SESSION_PREFIX_PREWARM"] = "0"
+        num_prompts = int(point_val) if method_key == "single_batch" else None
+
     if method_key == "single_batch":
-        num_prompts = int(point_val)
+        num_prompts = int(num_prompts if num_prompts is not None else point_val)
         request_rate = float("inf")
         env["BATCH_SIZE"] = str(point_val)
         env["GENERATE_BATCH_SIZE"] = str(point_val)
@@ -428,13 +1400,72 @@ def build_point_workload_env(
         env["REQUEST_RATE"] = "inf"
         env["RANDOM_INPUT_LEN"] = str(scenario["input_len"])
         env["RANDOM_OUTPUT_LEN"] = str(scenario["output_len"])
+        if (
+            is_generated_shared_prefix_scenario(scenario_key)
+            and env.get("GSP_SESSION_PREFIX_PREWARM") == "1"
+        ):
+            # Independent prefixes retain a much larger RadixCache working set.
+            # Capturing decode graphs above the only measured batch size wastes
+            # activation headroom without changing this point's execution path.
+            env["CUDA_GRAPH_MAX_BS"] = str(
+                min(int(env["CUDA_GRAPH_MAX_BS"]), int(point_val))
+            )
     else:
-        num_prompts, request_rate = acc_bench_workload(method_key, point_val)
+        if num_prompts is None:
+            num_prompts, request_rate = acc_bench_workload(
+                method_key, point_val, scenario_key=scenario_key
+            )
+        else:
+            request_rate = float(point_val)
         env["REQUEST_RATE"] = str(point_val)
         env["NUM_PROMPTS"] = str(num_prompts)
         env["RANDOM_INPUT_LEN"] = str(scenario["input_len"])
         env["RANDOM_OUTPUT_LEN"] = str(scenario["output_len"])
 
+    if (
+        is_generated_shared_prefix_scenario(scenario_key)
+        and env.get("GSP_SESSION_PREFIX_PREWARM") == "1"
+    ):
+        if method_key == "single_batch":
+            active_measured_requests = num_prompts
+        else:
+            configured_active_requests = str(
+                env.get("GSP_RPS_ACTIVE_REQUESTS", "") or ""
+            ).strip()
+            active_measured_requests = (
+                num_groups
+                if not configured_active_requests
+                else int(configured_active_requests)
+            )
+            if active_measured_requests <= 0:
+                raise ValueError("GSP_RPS_ACTIVE_REQUESTS must be positive")
+            # Every prewarmed group remains resident, while RPS serving can have
+            # more simultaneous requests than groups.  Keep at least one active
+            # request per group and allow a measured concurrency budget to be
+            # supplied without changing the CUDA graph capture policy.
+            active_measured_requests = min(
+                num_prompts, max(num_groups, active_measured_requests)
+            )
+            env["GSP_RPS_ACTIVE_REQUESTS"] = str(active_measured_requests)
+        prefix_len = int(scenario["prefix_len"])
+        unique_suffix_len = int(scenario["input_len"]) - prefix_len
+        required_tokens = (
+            num_groups * prefix_len
+            + active_measured_requests
+            * (unique_suffix_len + int(scenario["output_len"]))
+            + num_groups  # one generated token retained by each prefix-only warmup
+        )
+        env["MAX_TOTAL_TOKENS"] = str(
+            max(int(env["MAX_TOTAL_TOKENS"]), required_tokens)
+        )
+        min_mem_fraction = float(
+            env["GSP_SESSION_PREFIX_MIN_MEM_FRACTION_STATIC"]
+        )
+        env["MEM_FRACTION_STATIC"] = str(
+            max(float(env["MEM_FRACTION_STATIC"]), min_mem_fraction)
+        )
+
+    apply_point_workload_content_override(run_root, env)
     return env, num_prompts, request_rate
 
 
@@ -442,72 +1473,159 @@ def ensure_raw_lead_point(scenario_key: str, method_key: str, point_val: int) ->
     scenario = SCENARIOS[scenario_key]
     run_root = COMPARE_ROOT / f"sweep_{scenario_key}_{method_key}_point_{point_val}"
     env, num_prompts, _ = build_point_workload_env(scenario_key, method_key, point_val)
+    explicit_raw_reuse = (
+        os.environ.get("ACC_BENCH_REUSE_RAW") == "1"
+        and os.environ.get("ACC_BENCH_FORCE_RAW", "0") != "1"
+    )
+    explicit_skip_raw = (
+        (
+            os.environ.get("SKIP_RAW_SGLANG_COLLECT") == "1"
+            or explicit_raw_reuse
+        )
+        and os.environ.get("FORCE_RECOLLECT", "0") != "1"
+        and not env_enabled("FORCE_RAW_LEAD")
+    )
+    if explicit_skip_raw:
+        reusable = raw_lead_available(
+            run_root,
+            method_key,
+            input_len=int(scenario["input_len"]),
+            output_len=int(scenario["output_len"]),
+            num_prompts=num_prompts,
+            workload_path=(
+                Path(env["CANONICAL_WORKLOAD_PATH"])
+                if env.get("CANONICAL_WORKLOAD_PATH")
+                else None
+            ),
+            workload_env=env,
+        )
+        if (
+            not reusable
+            and not env.get("CANONICAL_WORKLOAD_PATH")
+            and not workload_text_validation_applicable(env, phase="raw")
+            and raw_data_available(run_root)
+            and (method_key == "single_batch" or raw_lead_dataset_path(run_root))
+        ):
+            reusable = True
+        if reusable:
+            print(
+                f"[sweeps] Reusing raw lead baseline under explicit "
+                f"raw-reuse policy: Scenario {scenario_key} | "
+                f"Method {method_key} | Point {point_val}"
+            )
+            write_raw_summary_from_metrics(run_root / "raw_sglang")
+            return True
+        print(
+            f"[sweeps] Raw lead is unavailable for Scenario {scenario_key} | "
+            f"Method {method_key} | Point {point_val}, and physical raw "
+            "collection is disabled by the explicit raw-reuse policy."
+        )
+        return False
+
     force_raw = (
         os.environ.get("FORCE_RECOLLECT", "0") == "1"
         or os.environ.get("SKIP_RAW_SGLANG_COLLECT") == "0"
         or env_enabled("FORCE_RAW_LEAD")
     )
 
-    if raw_lead_available(
-        run_root,
-        method_key,
-        input_len=int(scenario["input_len"]),
-        output_len=int(scenario["output_len"]),
-        num_prompts=num_prompts,
-    ) and not force_raw:
-        print(
-            f"[sweeps] Reusing raw lead baseline: Scenario {scenario_key} | "
-            f"Method {method_key} | Point {point_val}"
+    while True:
+        env, num_prompts, _ = build_point_workload_env(
+            scenario_key, method_key, point_val
         )
-        write_raw_summary_from_metrics(run_root / "raw_sglang")
-        return True
-
-    print(
-        f"[sweeps] RUNNING raw lead baseline: Scenario {scenario_key} "
-        f"({scenario['name']}) | Method {method_key} | Point {point_val}"
-    )
-    free_ports()
-    start_time = time.time()
-    try:
-        timeout_s = int(
-            env_value(
-                env,
-                "RAW_LEAD_POINT_TIMEOUT_SEC",
-                env.get("SWEEP_POINT_TIMEOUT_SEC", "2400"),
+        workload_path = (
+            Path(env["CANONICAL_WORKLOAD_PATH"])
+            if env.get("CANONICAL_WORKLOAD_PATH")
+            else None
+        )
+        if raw_lead_available(
+            run_root,
+            method_key,
+            input_len=int(scenario["input_len"]),
+            output_len=int(scenario["output_len"]),
+            num_prompts=num_prompts,
+            workload_path=workload_path,
+            workload_env=env,
+        ) and not force_raw:
+            print(
+                f"[sweeps] Reusing raw lead baseline: Scenario {scenario_key} | "
+                f"Method {method_key} | Point {point_val}"
             )
+            write_raw_summary_from_metrics(run_root / "raw_sglang")
+            return True
+
+        print(
+            f"[sweeps] RUNNING raw lead baseline: Scenario {scenario_key} "
+            f"({scenario['name']}) | Method {method_key} | Point {point_val} | "
+            f"{workload_content_parameter(env)}="
+            f"{env.get(workload_content_parameter(env))}"
         )
-        res = subprocess.run(
-            ["bash", "./run_raw_sglang_collect.sh"],
-            cwd=str(SCRIPT_DIR),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=timeout_s,
-        )
-    except subprocess.TimeoutExpired:
-        print(f"[sweeps] Raw lead timeout after {timeout_s} seconds.")
         free_ports()
-        return False
+        start_time = time.time()
+        try:
+            timeout_s = int(
+                env_value(
+                    env,
+                    "RAW_LEAD_POINT_TIMEOUT_SEC",
+                    env.get("SWEEP_POINT_TIMEOUT_SEC", "2400"),
+                )
+            )
+            res = subprocess.run(
+                ["bash", "./run_raw_sglang_collect.sh"],
+                cwd=str(SCRIPT_DIR),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            print(f"[sweeps] Raw lead timeout after {timeout_s} seconds.")
+            free_ports()
+            return False
 
-    duration = time.time() - start_time
-    print(f"[sweeps] Raw lead completed in {duration:.1f}s with code {res.returncode}")
-    if res.returncode != 0:
-        print("[sweeps] Raw lead failed. Log tail:\n" + "\n".join(res.stdout.splitlines()[-60:]))
-        return False
+        duration = time.time() - start_time
+        print(
+            f"[sweeps] Raw lead completed in {duration:.1f}s "
+            f"with code {res.returncode}"
+        )
+        guard = record_workload_text_guard(
+            run_root, "raw", env, returncode=res.returncode
+        )
+        if res.returncode == WORKLOAD_TEXT_RETRY_EXIT_CODE:
+            if guard and guard.get("retryable") and advance_workload_content_candidate(
+                run_root, env
+            ):
+                force_raw = True
+                continue
+            print(
+                "[sweeps] Raw lead stream-text validation could not be retried. "
+                "Log tail:\n" + "\n".join(res.stdout.splitlines()[-60:])
+            )
+            return False
+        if res.returncode != 0:
+            print(
+                "[sweeps] Raw lead failed. Log tail:\n"
+                + "\n".join(res.stdout.splitlines()[-60:])
+            )
+            return False
 
-    ok = raw_lead_available(
-        run_root,
-        method_key,
-        input_len=int(scenario["input_len"]),
-        output_len=int(scenario["output_len"]),
-        num_prompts=num_prompts,
-    )
-    if not ok:
-        print(f"[sweeps] Raw lead output failed validation under {run_root / 'raw_sglang'}")
-    else:
-        write_raw_summary_from_metrics(run_root / "raw_sglang")
-    return ok
+        ok = raw_lead_available(
+            run_root,
+            method_key,
+            input_len=int(scenario["input_len"]),
+            output_len=int(scenario["output_len"]),
+            num_prompts=num_prompts,
+            workload_path=workload_path,
+            workload_env=env,
+        )
+        if not ok:
+            print(
+                f"[sweeps] Raw lead output failed validation under "
+                f"{run_root / 'raw_sglang'}"
+            )
+        else:
+            write_raw_summary_from_metrics(run_root / "raw_sglang")
+        return ok
 
 
 def actual_data_available(run_root: Path) -> bool:
@@ -649,11 +1767,67 @@ def reusable_raw_sglang_metrics_path(
     input_len: int,
     output_len: int,
     num_prompts: int,
+    workload_path: Path | None = None,
+    workload_env: dict | None = None,
 ) -> Path | None:
     path = run_root / "raw_sglang" / "client_metrics.jsonl"
+    config = find_event(
+        run_root / "raw_sglang" / "raw_events.jsonl", "raw_collect_config"
+    )
+    if not config:
+        return None
+    if workload_path is not None:
+        expected_sha = workload_sha256(workload_path)
+        manifest = _load_json_file(workload_manifest_path(workload_path)) or {}
+        expected_prewarm = bool(manifest.get("session_prefix_prewarm", False))
+        expected_warmup_count = int(
+            manifest.get("session_prefix_warmup_request_count", 0) or 0
+        )
+        if (
+            not expected_sha
+            or config.get("workload_sha256") != expected_sha
+            or not workload_manifest_matches_env(workload_path, workload_env)
+            or bool(config.get("gsp_session_prefix_prewarm", False))
+            != expected_prewarm
+            or int(
+                config.get("gsp_session_prefix_warmup_request_count", 0) or 0
+            )
+            != expected_warmup_count
+        ):
+            return None
+    topology = model_parallel_topology(workload_env or os.environ)
+    for field, expected_value in (
+        ("tp_size", topology["tp_size"]),
+        ("ep_size", topology["ep_size"]),
+        ("dp_size", topology["dp_size"]),
+        ("sglang_moe_a2a_backend", topology["moe_a2a_backend"]),
+        ("sglang_moe_runner_backend", topology["moe_runner_backend"]),
+    ):
+        if str(config.get(field)) != str(expected_value):
+            return None
+    if workload_env is not None:
+        if workload_path is None and str(config.get("generate_token_base")) != str(
+            workload_env.get("GENERATE_TOKEN_BASE", "1000")
+        ):
+            return None
+        if not workload_text_guard_matches(run_root, "raw", workload_env):
+            return None
     row = _load_latest_jsonl_row(path)
     if not row:
         return None
+    if workload_path is not None:
+        prewarm = row.get("session_prefix_prewarm")
+        if expected_prewarm:
+            if not isinstance(prewarm, dict):
+                return None
+            if int(prewarm.get("request_count") or 0) != expected_warmup_count:
+                return None
+            if int(prewarm.get("successful_request_count") or 0) != (
+                expected_warmup_count
+            ):
+                return None
+        elif prewarm:
+            return None
     if row.get("completed") != num_prompts:
         return None
 
@@ -680,6 +1854,7 @@ def find_event(path: Path, event_name: str) -> dict | None:
     if not path.exists():
         return None
     try:
+        latest = None
         with path.open("r", encoding="utf-8") as f:
             for line in f:
                 try:
@@ -687,7 +1862,8 @@ def find_event(path: Path, event_name: str) -> dict | None:
                 except Exception:
                     continue
                 if row.get("event") == event_name:
-                    return row
+                    latest = row
+        return latest
     except Exception:
         return None
     return None
@@ -701,6 +1877,96 @@ def parse_gpu_count(gpu_str: str | None) -> int:
     return len(tokens)
 
 
+def model_parallel_topology(environ: dict) -> dict[str, object]:
+    tp_size = int(str(environ.get("TP_SIZE", ENV_DEFAULTS["TP_SIZE"])).strip())
+    ep_size = int(str(environ.get("EP_SIZE", ENV_DEFAULTS["EP_SIZE"])).strip())
+    dp_size = int(str(environ.get("DP_SIZE", ENV_DEFAULTS["DP_SIZE"])).strip())
+    visible_devices = environ.get("CUDA_VISIBLE_DEVICES") or environ.get(
+        "REAL_CUDA_VISIBLE_DEVICES", ENV_DEFAULTS["CUDA_VISIBLE_DEVICES"]
+    )
+    return {
+        "tp_size": tp_size,
+        "ep_size": ep_size,
+        "dp_size": dp_size,
+        "world_size": tp_size * dp_size,
+        "visible_devices": str(visible_devices or ""),
+        "visible_gpu_count": parse_gpu_count(str(visible_devices or "")),
+        "moe_a2a_backend": str(
+            environ.get(
+                "SGLANG_MOE_A2A_BACKEND",
+                ENV_DEFAULTS["SGLANG_MOE_A2A_BACKEND"],
+            )
+        ),
+        "moe_runner_backend": str(
+            environ.get(
+                "SGLANG_MOE_RUNNER_BACKEND",
+                ENV_DEFAULTS["SGLANG_MOE_RUNNER_BACKEND"],
+            )
+        ),
+    }
+
+
+def validate_model_parallel_config(environ: dict) -> None:
+    topology = model_parallel_topology(environ)
+    tp_size = int(topology["tp_size"])
+    ep_size = int(topology["ep_size"])
+    dp_size = int(topology["dp_size"])
+    world_size = int(topology["world_size"])
+    gpu_count = int(topology["visible_gpu_count"])
+
+    if min(tp_size, ep_size, dp_size) <= 0:
+        raise ValueError(
+            f"TP_SIZE, EP_SIZE, and DP_SIZE must be positive; got "
+            f"TP_SIZE={tp_size}, EP_SIZE={ep_size}, DP_SIZE={dp_size}."
+        )
+    if world_size % ep_size != 0:
+        raise ValueError(
+            "The MoE parallel domain must divide the model world size; got "
+            f"TP_SIZE*DP_SIZE={world_size}, EP_SIZE={ep_size}."
+        )
+    if gpu_count and gpu_count < world_size:
+        raise ValueError(
+            "CUDA_VISIBLE_DEVICES does not contain enough GPUs for the configured "
+            f"model world: need {world_size}, got {gpu_count} "
+            f"({topology['visible_devices']!r})."
+        )
+
+
+def validate_parallel_sweep_config(environ: dict) -> None:
+    """Keep independent-instance parallelism limited to single-GPU points."""
+    if str(environ.get("PARALLEL_SWEEP", "0")).strip().lower() not in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return
+
+    topology = model_parallel_topology(environ)
+    tp_size = int(topology["tp_size"])
+    ep_size = int(topology["ep_size"])
+    dp_size = int(topology["dp_size"])
+    visible_devices = str(topology["visible_devices"])
+    gpu_count = int(topology["visible_gpu_count"])
+    if tp_size != 1 or ep_size != 1 or dp_size != 1 or gpu_count != 1:
+        raise ValueError(
+            "PARALLEL_SWEEP=1 is only supported for independent TP=1, EP=1, DP=1, single-GPU "
+            f"instances; got TP_SIZE={tp_size}, EP_SIZE={ep_size}, DP_SIZE={dp_size}, "
+            f"CUDA_VISIBLE_DEVICES={visible_devices!r}. "
+            "For model-parallel points, unset PARALLEL_SWEEP and launch one process with the complete "
+            "multi-GPU device group."
+        )
+
+
+def normalize_kv_cache_dtype(value: object) -> str:
+    text = str(value or "").strip().lower()
+    if text in ("bf16", "bfloat16", "torch.bfloat16"):
+        return "BF16"
+    if text.startswith("fp8") or text.startswith("torch.float8"):
+        return "FP8"
+    return text.upper()
+
+
 def is_actual_config_stale(run_root: Path, env: dict) -> bool:
     """Check if actual trace collection config has changed.
 
@@ -712,7 +1978,67 @@ def is_actual_config_stale(run_root: Path, env: dict) -> bool:
     if not config:
         return True
 
-    # 1. Compare GPU Count (ignore physical index differences like "0,1,2,3" vs "4,5,6,7")
+    workload_path_value = str(env.get("CANONICAL_WORKLOAD_PATH", "") or "").strip()
+    if workload_path_value:
+        workload_path = Path(workload_path_value)
+        expected_sha = workload_sha256(workload_path)
+        manifest = _load_json_file(workload_manifest_path(workload_path)) or {}
+        expected_prewarm = bool(manifest.get("session_prefix_prewarm", False))
+        expected_warmup_count = int(
+            manifest.get("session_prefix_warmup_request_count", 0) or 0
+        )
+        if (
+            not expected_sha
+            or config.get("workload_sha256") != expected_sha
+            or not workload_manifest_matches_env(workload_path, env)
+            or bool(config.get("gsp_session_prefix_prewarm", False))
+            != expected_prewarm
+            or int(
+                config.get("gsp_session_prefix_warmup_request_count", 0) or 0
+            )
+            != expected_warmup_count
+        ):
+            print(
+                f"[sweeps] Trace config invalidated for {run_root.name}: "
+                f"canonical workload changed ({config.get('workload_sha256')!r} -> {expected_sha!r})"
+            )
+            return True
+    elif str(config.get("generate_token_base")) != str(
+        env.get("GENERATE_TOKEN_BASE", "1000")
+    ):
+        print(
+            f"[sweeps] Trace config invalidated for {run_root.name}: "
+            "GENERATE_TOKEN_BASE changed "
+            f"({config.get('generate_token_base')!r} -> "
+            f"{env.get('GENERATE_TOKEN_BASE')!r})"
+        )
+        return True
+
+    if not workload_text_guard_matches(run_root, "actual", env):
+        print(
+            f"[sweeps] Trace config invalidated for {run_root.name}: "
+            "stream-text guard is missing, failed, or belongs to another workload."
+        )
+        return True
+
+    topology = model_parallel_topology(env)
+    topology_fields = {
+        "tp_size": int(topology["tp_size"]),
+        "ep_size": int(topology["ep_size"]),
+        "dp_size": int(topology["dp_size"]),
+        "sglang_moe_a2a_backend": str(topology["moe_a2a_backend"]),
+        "sglang_moe_runner_backend": str(topology["moe_runner_backend"]),
+    }
+    for field, current_value in topology_fields.items():
+        past_value = config.get(field)
+        if past_value is None or str(past_value) != str(current_value):
+            print(
+                f"[sweeps] Trace config invalidated for {run_root.name}: "
+                f"{field} changed or was not recorded ({past_value!r} -> {current_value!r})"
+            )
+            return True
+
+    # Compare GPU Count (ignore physical index differences like "0,1,2,3" vs "4,5,6,7")
     past_devices = config.get("cuda_visible_devices")
     current_devices = env.get("CUDA_VISIBLE_DEVICES") or env.get("REAL_CUDA_VISIBLE_DEVICES")
     past_count = parse_gpu_count(past_devices)
@@ -724,7 +2050,7 @@ def is_actual_config_stale(run_root: Path, env: dict) -> bool:
         )
         return True
 
-    # 2. Compare SGLang DeepGEMM software configs
+    # Compare SGLang DeepGEMM software configs
     if str(config.get("sglang_enable_jit_deepgemm")) != str(env.get("SGLANG_ENABLE_JIT_DEEPGEMM", "0")):
         print(f"[sweeps] Trace config invalidated for {run_root.name}: SGLANG_ENABLE_JIT_DEEPGEMM changed.")
         return True
@@ -734,7 +2060,7 @@ def is_actual_config_stale(run_root: Path, env: dict) -> bool:
         print(f"[sweeps] Trace config invalidated for {run_root.name}: SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM changed.")
         return True
 
-    # 3. Compare EP dispatch algorithm & shared experts fusion
+    # Compare EP dispatch algorithm & shared experts fusion
     current_ep = str(env.get("SGLANG_EP_DISPATCH_ALGORITHM", "fake"))
     past_ep = config.get("sglang_ep_dispatch_algorithm")
     if past_ep is not None and str(past_ep) != current_ep:
@@ -750,6 +2076,22 @@ def is_actual_config_stale(run_root: Path, env: dict) -> bool:
             print(f"[sweeps] Trace config invalidated for {run_root.name}: SGLANG_DISABLE_SHARED_EXPERTS_FUSION changed ({past_fusion_str!r} -> {current_fusion_str!r}).")
             return True
 
+    manual_attention = str(env.get("SGLANG_ATTENTION_BACKEND", "") or "").strip()
+    if manual_attention and config.get("attention_backend") != manual_attention:
+        print(
+            f"[sweeps] Trace config invalidated for {run_root.name}: "
+            f"attention backend changed ({config.get('attention_backend')!r} -> {manual_attention!r})"
+        )
+        return True
+
+    manual_kv = normalize_kv_cache_dtype(env.get("SGLANG_KV_CACHE_DTYPE", ""))
+    if manual_kv and normalize_kv_cache_dtype(config.get("kv_cache_dtype")) != manual_kv:
+        print(
+            f"[sweeps] Trace config invalidated for {run_root.name}: "
+            f"KV cache dtype changed ({config.get('kv_cache_dtype')!r} -> {manual_kv!r})"
+        )
+        return True
+
     return False
 
 
@@ -759,9 +2101,51 @@ def is_aic_config_stale(run_root: Path, env: dict) -> bool:
     if not config:
         return True
 
+    workload_path_value = str(env.get("CANONICAL_WORKLOAD_PATH", "") or "").strip()
+    if workload_path_value:
+        workload_path = Path(workload_path_value)
+        expected_sha = workload_sha256(workload_path)
+        if (
+            not expected_sha
+            or config.get("workload_sha256") != expected_sha
+            or not workload_manifest_matches_env(workload_path, env)
+        ):
+            print(
+                f"[sweeps] AIC replay config invalidated for {run_root.name}: "
+                "canonical workload changed "
+                f"({config.get('workload_sha256')!r} -> {expected_sha!r})"
+            )
+            return True
+
+    # New runtime-contract fields must be present so old empirical-module
+    # replay artifacts are not silently reused. This invalidates only AIC
+    # replay; the recorded real trace remains reusable.
+    for key in (
+        "attention_backend",
+        "kv_cache_data_type",
+        "module_kv_cache_data_type",
+    ):
+        if not config.get(key):
+            print(
+                f"[sweeps] AIC replay config invalidated for {run_root.name}: "
+                f"missing {key}"
+            )
+            return True
+    for key in (
+        "cuda_graph_enabled",
+        "cuda_graph_padding_enabled",
+        "cuda_graph_batch_sizes",
+    ):
+        if key not in config:
+            print(
+                f"[sweeps] AIC replay config invalidated for {run_root.name}: "
+                f"missing {key}"
+            )
+            return True
+
     # 1. Compare GPU Model / Accelerator Name
     past_device = config.get("device_name")
-    current_device = env.get("AIC_DEVICE_NAME", ENV_DEFAULTS["AIC_DEVICE_NAME"])
+    current_device = env.get("AIC_DEVICE_NAME", "h100_pcie")
     if past_device and current_device and past_device != current_device:
         print(
             f"[sweeps] AIC replay config invalidated for {run_root.name}: "
@@ -771,7 +2155,7 @@ def is_aic_config_stale(run_root: Path, env: dict) -> bool:
 
     # 2. Compare Workload Distribution
     past_dist = config.get("workload_distribution")
-    current_dist = env.get("AIC_WORKLOAD_DISTRIBUTION", "balanced")
+    current_dist = expected_aic_workload_distribution(env)
     if past_dist and current_dist and past_dist != current_dist:
         print(
             f"[sweeps] AIC replay config invalidated for {run_root.name}: "
@@ -780,13 +2164,55 @@ def is_aic_config_stale(run_root: Path, env: dict) -> bool:
         return True
 
     past_strict = config.get("strict_workload_distribution")
-    current_strict = str(
-        env.get("AIC_STRICT_WORKLOAD_DISTRIBUTION", ENV_DEFAULTS["AIC_STRICT_WORKLOAD_DISTRIBUTION"])
-    ).strip().lower() in {"1", "true", "yes", "on"}
-    if past_strict is not None and bool(past_strict) != current_strict:
+    current_strict = expected_aic_strict_workload_distribution(env)
+    if past_strict is None or bool(past_strict) != current_strict:
         print(
             f"[sweeps] AIC replay config invalidated for {run_root.name}: "
-            f"strict_workload_distribution changed ({bool(past_strict)!r} -> {current_strict!r})"
+            "strict workload distribution changed "
+            f"({past_strict!r} -> {current_strict!r})"
+        )
+        return True
+
+    topology = model_parallel_topology(env)
+    aic_topology_fields = {
+        "tp_size": int(topology["tp_size"]),
+        "ep_size": int(topology["ep_size"]),
+        "dp_size": int(topology["dp_size"]),
+        "sglang_moe_a2a_backend": str(topology["moe_a2a_backend"]),
+        "sglang_moe_runner_backend": str(topology["moe_runner_backend"]),
+    }
+    for field, current_value in aic_topology_fields.items():
+        past_value = config.get(field)
+        if past_value is None or str(past_value) != str(current_value):
+            print(
+                f"[sweeps] AIC replay config invalidated for {run_root.name}: "
+                f"{field} changed or was not recorded ({past_value!r} -> {current_value!r})"
+            )
+            return True
+
+
+    manual_attention = str(env.get("SGLANG_ATTENTION_BACKEND", "") or "").strip()
+    if manual_attention and config.get("attention_backend") != manual_attention:
+        print(
+            f"[sweeps] AIC replay config invalidated for {run_root.name}: "
+            f"attention backend changed ({config.get('attention_backend')!r} -> {manual_attention!r})"
+        )
+        return True
+
+    manual_kv = normalize_kv_cache_dtype(env.get("SGLANG_KV_CACHE_DTYPE", ""))
+    if manual_kv and normalize_kv_cache_dtype(config.get("kv_cache_data_type")) != manual_kv:
+        print(
+            f"[sweeps] AIC replay config invalidated for {run_root.name}: "
+            f"KV cache dtype changed ({config.get('kv_cache_data_type')!r} -> {manual_kv!r})"
+        )
+        return True
+
+    module_kv = str(env.get("AIC_MODULE_KV_CACHE_DTYPE", "FP8") or "FP8").upper()
+    if str(config.get("module_kv_cache_data_type", "")).upper() != module_kv:
+        print(
+            f"[sweeps] AIC replay config invalidated for {run_root.name}: "
+            "module KV lookup dtype changed "
+            f"({config.get('module_kv_cache_data_type')!r} -> {module_kv!r})"
         )
         return True
 
@@ -850,6 +2276,277 @@ def validate_mape_payload(
     return issues
 
 
+def canonical_workload_integrity(
+    run_root: Path, env: dict
+) -> tuple[dict[str, object], list[str]]:
+    """Audit the one canonical GSP artifact across every completed consumer."""
+    workload_value = str(env.get("CANONICAL_WORKLOAD_PATH", "") or "").strip()
+    if not workload_value:
+        return {}, []
+    path = Path(workload_value)
+    manifest = _load_json_file(workload_manifest_path(path)) or {}
+    expected_sha = workload_sha256(path)
+    issues: list[str] = []
+    if not expected_sha:
+        issues.append("canonical workload or byte-accurate manifest SHA256 is missing")
+        return {"path": str(path), "workload_sha256": None}, issues
+    if not workload_manifest_matches_env(path, env):
+        issues.append("canonical manifest semantic mode/order/shape/seed mismatch")
+
+    rows = _load_jsonl_rows(path)
+    expected_n = int(manifest.get("num_prompts") or 0)
+    if len(rows) != expected_n:
+        issues.append(f"canonical request count={len(rows)}, expected {expected_n}")
+    expected_input = int(manifest.get("input_length") or 0)
+    expected_output = int(manifest.get("output_length") or 0)
+    expected_prefix = int(manifest.get("shared_prefix_length") or 0)
+    if any(
+        int(row.get("input_length") or -1) != expected_input
+        or len(row.get("input_ids") or []) != expected_input
+        or int(row.get("output_length") or -1) != expected_output
+        or int(row.get("shared_prefix_length") or -1) != expected_prefix
+        for row in rows
+    ):
+        issues.append("canonical rid/shape mismatch")
+    rids = [str(row.get("rid")) for row in rows]
+    if len(set(rids)) != len(rids) or any(rid in {"", "None"} for rid in rids):
+        issues.append("canonical RID values are missing or duplicated")
+    if any(int(row.get("dispatch_index", -1)) != index for index, row in enumerate(rows)):
+        issues.append("canonical dispatch order mismatch")
+    adjacent_same_group_count = sum(
+        left.get("group_id") == right.get("group_id")
+        for left, right in zip(rows, rows[1:])
+    )
+    round_robin_dispatch_mismatch_count = 0
+    if manifest.get("order_policy") == "mixed" and adjacent_same_group_count:
+        issues.append(
+            f"mixed canonical workload has {adjacent_same_group_count} adjacent same-group pairs"
+        )
+    if manifest.get("order_policy") == "round_robin":
+        try:
+            expected_dispatch = expected_round_robin_dispatch(manifest)
+        except (TypeError, ValueError) as exc:
+            issues.append(f"invalid round-robin group sizes: {exc}")
+            expected_dispatch = []
+        actual_dispatch = [
+            (int(row.get("group_id") or 0), int(row.get("occurrence_id") or 0))
+            for row in rows
+        ]
+        round_robin_dispatch_mismatch_count = sum(
+            actual != expected
+            for actual, expected in zip(actual_dispatch, expected_dispatch)
+        ) + abs(len(actual_dispatch) - len(expected_dispatch))
+        if round_robin_dispatch_mismatch_count:
+            issues.append(
+                "round-robin canonical dispatch mismatch count="
+                f"{round_robin_dispatch_mismatch_count}"
+            )
+    session_prefix_prewarm = bool(manifest.get("session_prefix_prewarm", False))
+    session_prefix_warmup_request_count = 0
+    if session_prefix_prewarm:
+        try:
+            from gsp_workload import build_session_prefix_warmup_rows
+
+            session_prefix_warmup_request_count = len(
+                build_session_prefix_warmup_rows(path)
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            issues.append(f"invalid session prefix prewarm groups: {exc}")
+        expected_warmup_count = int(manifest.get("num_groups") or 0)
+        if session_prefix_warmup_request_count != expected_warmup_count:
+            issues.append(
+                "session prefix warmup request count="
+                f"{session_prefix_warmup_request_count}, expected {expected_warmup_count}"
+            )
+
+    consumers = {
+        "raw": find_event(
+            run_root / "raw_sglang" / "raw_events.jsonl", "raw_collect_config"
+        ),
+        "actual": find_event(
+            run_root / "actual" / "events.jsonl", "collect_config"
+        ),
+        "hisim": find_event(
+            run_root / "hisim_real" / "events.jsonl",
+            "hisim_replay_workload_metadata",
+        ),
+        "hisim_aic": find_event(
+            run_root / "hisim_aic" / "events.jsonl",
+            "hisim_replay_workload_metadata",
+        ),
+    }
+    consumer_hashes: dict[str, str | None] = {}
+    for name, config in consumers.items():
+        observed_sha = None if config is None else config.get("workload_sha256")
+        consumer_hashes[name] = str(observed_sha) if observed_sha else None
+        if observed_sha != expected_sha:
+            issues.append(
+                f"{name} workload SHA256={observed_sha!r}, expected {expected_sha!r}"
+            )
+
+    actual_rows = _load_jsonl_rows(run_root / "actual" / "requests.jsonl")
+    actual_rids = [str(row.get("rid")) for row in actual_rows]
+    if actual_rids != rids:
+        issues.append("actual/canonical RID order mismatch")
+    actual_by_rid = {str(row.get("rid")): row for row in actual_rows}
+    unexpected_radix_eviction_count = 0
+    missing_cache_observation_count = 0
+    for canonical_row in rows:
+        if (
+            not session_prefix_prewarm
+            and int(canonical_row.get("occurrence_id") or 0) == 0
+        ):
+            continue
+        actual_row = actual_by_rid.get(str(canonical_row.get("rid"))) or {}
+        observed = actual_row.get("final_prefix_cache_len")
+        if observed is None:
+            missing_cache_observation_count += 1
+        elif int(observed or 0) <= 0:
+            unexpected_radix_eviction_count += 1
+    if unexpected_radix_eviction_count:
+        issues.append(
+            "unexpected radix eviction/cache miss count="
+            f"{unexpected_radix_eviction_count}"
+        )
+    if missing_cache_observation_count:
+        issues.append(
+            "missing final_prefix_cache_len count="
+            f"{missing_cache_observation_count}"
+        )
+
+    session_actual_group_violation_count = 0
+    session_group_uniqueness_required = bool(
+        session_prefix_prewarm
+        and str(manifest.get("request_rate", "")).lower() == "inf"
+        and int(manifest.get("prompts_per_group") or 0) == 1
+    )
+    if session_prefix_prewarm:
+        group_by_rid = {
+            str(row["rid"]): int(row["group_id"])
+            for row in rows
+        }
+        for event in _load_jsonl_rows(run_root / "actual" / "events.jsonl"):
+            if event.get("event") != "batch_forward" or event.get("phase") != "end":
+                continue
+            if str(event.get("mode", "")).upper() != "DECODE":
+                continue
+            event_rids = [
+                str(rid)
+                for rid in event.get("rid_list") or []
+                if str(rid) in group_by_rid
+            ]
+            groups = [group_by_rid[rid] for rid in event_rids]
+            if len(groups) != len(set(groups)):
+                session_actual_group_violation_count += 1
+        if session_actual_group_violation_count and session_group_uniqueness_required:
+            issues.append(
+                "session actual decode batch group multiplicity violations="
+                f"{session_actual_group_violation_count}"
+            )
+
+        raw_metrics_prewarm = (
+            _load_latest_jsonl_row(
+                run_root / "raw_sglang" / "client_metrics.jsonl"
+            )
+            or {}
+        ).get("session_prefix_prewarm")
+        actual_metrics_prewarm = (
+            _load_latest_jsonl_row(run_root / "actual" / "client_metrics.jsonl")
+            or {}
+        ).get("session_prefix_prewarm")
+        required_evidence = {
+            "raw": find_event(
+                run_root / "raw_sglang" / "raw_events.jsonl",
+                "raw_session_prefix_prewarm_e2e",
+            )
+            or raw_metrics_prewarm,
+            "actual": find_event(
+                run_root / "actual" / "events.jsonl",
+                "actual_session_prefix_prewarm_e2e",
+            )
+            or actual_metrics_prewarm,
+            "hisim": find_event(
+                run_root / "hisim_real" / "events.jsonl",
+                "hisim_session_prefix_prewarm_end",
+            ),
+            "hisim_aic": find_event(
+                run_root / "hisim_aic" / "events.jsonl",
+                "hisim_session_prefix_prewarm_end",
+            ),
+        }
+        for source, evidence in required_evidence.items():
+            if not isinstance(evidence, dict):
+                issues.append(f"{source} session prefix prewarm evidence is missing")
+            elif int(evidence.get("request_count") or 0) != (
+                session_prefix_warmup_request_count
+            ):
+                issues.append(
+                    f"{source} session prefix prewarm request count="
+                    f"{evidence.get('request_count')}, expected "
+                    f"{session_prefix_warmup_request_count}"
+                )
+
+    raw_metrics = _load_latest_jsonl_row(
+        run_root / "raw_sglang" / "client_metrics.jsonl"
+    ) or {}
+    raw_rids = raw_metrics.get("rids")
+    if isinstance(raw_rids, list) and [str(rid) for rid in raw_rids] != rids:
+        issues.append("raw/canonical RID order mismatch")
+    client_error_count = 0
+    for metrics_path in (
+        run_root / "raw_sglang" / "client_metrics.jsonl",
+        run_root / "actual" / "client_metrics.jsonl",
+    ):
+        metrics = _load_latest_jsonl_row(metrics_path) or {}
+        errors = metrics.get("errors")
+        if isinstance(errors, list):
+            client_error_count += sum(bool(str(error or "").strip()) for error in errors)
+    if client_error_count:
+        issues.append(f"client/OOM error count={client_error_count}")
+
+    acc_path = existing_acc_bench_result_path(run_root)
+    if acc_path is not None:
+        acc_report = _load_json_file(acc_path) or {}
+        acc_sha = (acc_report.get("dataset") or {}).get("workload_sha256")
+        consumer_hashes["acc"] = str(acc_sha) if acc_sha else None
+        if acc_sha != expected_sha:
+            issues.append(
+                f"ACC workload SHA256={acc_sha!r}, expected {expected_sha!r}"
+            )
+
+    return (
+        {
+            "path": str(path),
+            "workload_sha256": expected_sha,
+            "content_sha256": manifest.get("content_sha256"),
+            "arrival_base_sha256": manifest.get("arrival_base_sha256"),
+            "order_policy": manifest.get("order_policy"),
+            "session_prefix_prewarm": session_prefix_prewarm,
+            "session_prefix_warmup_request_count": (
+                session_prefix_warmup_request_count
+            ),
+            "num_groups": manifest.get("num_groups"),
+            "prompts_per_group": manifest.get("prompts_per_group"),
+            "request_count": len(rows),
+            "adjacent_same_group_count": adjacent_same_group_count,
+            "round_robin_dispatch_mismatch_count": (
+                round_robin_dispatch_mismatch_count
+            ),
+            "unexpected_radix_eviction_count": unexpected_radix_eviction_count,
+            "missing_cache_observation_count": missing_cache_observation_count,
+            "session_actual_group_violation_count": (
+                session_actual_group_violation_count
+            ),
+            "session_group_uniqueness_required": (
+                session_group_uniqueness_required
+            ),
+            "client_error_count": client_error_count,
+            "consumer_workload_sha256": consumer_hashes,
+        },
+        issues,
+    )
+
+
 def check_scenario_method_results(
     method_key: str,
     scenario_key: str,
@@ -864,6 +2561,8 @@ def check_scenario_method_results(
             os.environ.get("REAL_CUDA_VISIBLE_DEVICES", ENV_DEFAULTS["CUDA_VISIBLE_DEVICES"]),
         )
     )
+    expected_gpu_count = parse_gpu_count(expected_cuda_devices)
+    expected_topology = model_parallel_topology(os.environ)
     expected_deepgemm = str(
         os.environ.get(
             "SGLANG_ENABLE_JIT_DEEPGEMM",
@@ -878,6 +2577,7 @@ def check_scenario_method_results(
     )
     expected_aic_deepgemm_disabled = expected_deepgemm == "0"
     expected_aic_distribution = expected_aic_workload_distribution()
+    expected_aic_strict_distribution = expected_aic_strict_workload_distribution()
     check = {
         "schema": "hisim_sweep_scenario_method_check.v1",
         "scenario": scenario_key,
@@ -894,6 +2594,25 @@ def check_scenario_method_results(
     for pt in sweep_points:
         run_root = COMPARE_ROOT / f"sweep_{scenario_key}_{method_key}_point_{pt}"
         point_issues = []
+        workload_integrity = {}
+        if is_generated_shared_prefix_scenario(scenario_key):
+            point_env, _, _ = build_point_workload_env(
+                scenario_key, method_key, pt
+            )
+            workload_integrity, workload_issues = canonical_workload_integrity(
+                run_root, point_env
+            )
+            point_issues.extend(
+                f"canonical_workload: {issue}" for issue in workload_issues
+            )
+            diagnostics_path = (
+                run_root / "compare_aic" / "gsp_workload_diagnostics.json"
+            )
+            workload_diagnostics = _load_json_file(diagnostics_path) or {}
+            if not workload_diagnostics:
+                point_issues.append("canonical_workload: batch diagnostics missing")
+        else:
+            workload_diagnostics = {}
         standard = load_pair_mape(
             run_root,
             selected_mape_filename(mape_use_raw),
@@ -925,10 +2644,25 @@ def check_scenario_method_results(
         if actual_config is None:
             point_issues.append("actual collect_config event missing")
         else:
-            if str(actual_config.get("cuda_visible_devices")) != expected_cuda_devices:
+            actual_cuda_devices = actual_config.get("cuda_visible_devices")
+            actual_gpu_count = parse_gpu_count(actual_cuda_devices)
+            if actual_gpu_count != expected_gpu_count:
                 point_issues.append(
-                    f"actual CUDA_VISIBLE_DEVICES={actual_config.get('cuda_visible_devices')!r}, expected {expected_cuda_devices!r}"
+                    "actual GPU count from CUDA_VISIBLE_DEVICES="
+                    f"{actual_cuda_devices!r} is {actual_gpu_count}, expected "
+                    f"{expected_gpu_count} from {expected_cuda_devices!r}"
                 )
+            for field, expected_value in (
+                ("tp_size", expected_topology["tp_size"]),
+                ("ep_size", expected_topology["ep_size"]),
+                ("dp_size", expected_topology["dp_size"]),
+                ("sglang_moe_a2a_backend", expected_topology["moe_a2a_backend"]),
+                ("sglang_moe_runner_backend", expected_topology["moe_runner_backend"]),
+            ):
+                if str(actual_config.get(field)) != str(expected_value):
+                    point_issues.append(
+                        f"actual {field}={actual_config.get(field)!r}, expected {expected_value!r}"
+                    )
             if str(actual_config.get("sglang_enable_jit_deepgemm")) != expected_deepgemm:
                 point_issues.append(
                     f"SGLANG_ENABLE_JIT_DEEPGEMM was recorded as {actual_config.get('sglang_enable_jit_deepgemm')!r}, expected {expected_deepgemm!r}"
@@ -946,13 +2680,10 @@ def check_scenario_method_results(
         if aic_config is None:
             point_issues.append("hisim_aic_predictor_config event missing")
         else:
-            expected_aic_device = env.get(
-                "AIC_DEVICE_NAME", ENV_DEFAULTS["AIC_DEVICE_NAME"]
-            )
+            expected_aic_device = os.environ.get("AIC_DEVICE_NAME", "h100_pcie")
             if aic_config.get("device_name") != expected_aic_device:
                 point_issues.append(
-                    f"AIC device_name={aic_config.get('device_name')!r}, "
-                    f"expected {expected_aic_device!r}"
+                    f"AIC device_name={aic_config.get('device_name')!r}, expected {expected_aic_device!r}"
                 )
             if aic_config.get("backend_version") != "0.5.9":
                 point_issues.append(
@@ -963,20 +2694,23 @@ def check_scenario_method_results(
                     "AIC workload_distribution="
                     f"{aic_config.get('workload_distribution')!r}, expected {expected_aic_distribution!r}"
                 )
-            expected_aic_strict = str(
-                env.get(
-                    "AIC_STRICT_WORKLOAD_DISTRIBUTION",
-                    ENV_DEFAULTS["AIC_STRICT_WORKLOAD_DISTRIBUTION"],
-                )
-            ).strip().lower() in {"1", "true", "yes", "on"}
-            if aic_config.get("strict_workload_distribution") is None or bool(
-                aic_config.get("strict_workload_distribution")
-            ) != expected_aic_strict:
+            if bool(aic_config.get("strict_workload_distribution", False)) != expected_aic_strict_distribution:
                 point_issues.append(
                     "AIC strict_workload_distribution="
                     f"{aic_config.get('strict_workload_distribution')!r}, "
-                    f"expected {expected_aic_strict!r}"
+                    f"expected {expected_aic_strict_distribution!r}"
                 )
+            for field, expected_value in (
+                ("tp_size", expected_topology["tp_size"]),
+                ("ep_size", expected_topology["ep_size"]),
+                ("dp_size", expected_topology["dp_size"]),
+                ("sglang_moe_a2a_backend", expected_topology["moe_a2a_backend"]),
+                ("sglang_moe_runner_backend", expected_topology["moe_runner_backend"]),
+            ):
+                if str(aic_config.get(field)) != str(expected_value):
+                    point_issues.append(
+                        f"AIC {field}={aic_config.get(field)!r}, expected {expected_value!r}"
+                    )
             if aic_config.get("deepgemm_disabled") is not expected_aic_deepgemm_disabled:
                 point_issues.append(
                     "AIC replay recorded deepgemm_disabled="
@@ -993,6 +2727,8 @@ def check_scenario_method_results(
             "ok": point_ok,
             "standard_mean_mape_percent": (standard or {}).get("mean_mape_percent"),
             "aic_mean_mape_percent": (aic or {}).get("mean_mape_percent"),
+            "canonical_workload": workload_integrity,
+            "gsp_workload_diagnostics": workload_diagnostics,
             **latency_counts,
             "issues": point_issues,
         }
@@ -1024,16 +2760,41 @@ def check_scenario_method_results(
             print(f"[sweeps]   point {item['point']}: {item['issues'][:5]}")
     return bool(check["ok"])
 
+def _configured_sweep_ports() -> list[int]:
+    ports: list[int] = []
+    for name, default in (
+        ("PORT", "31020"),
+        ("RAW_PORT", "31021"),
+        ("ACC_BENCH_REAL_PORT", "31020"),
+        ("ACC_BENCH_SIM_PORT", "31022"),
+    ):
+        value = str(os.environ.get(name, default)).strip()
+        if not value:
+            continue
+        port = int(value)
+        if port not in ports:
+            ports.append(port)
+    return ports
+
+
+def _port_has_listener(port: int, host: str = "127.0.0.1") -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.2)
+        return sock.connect_ex((host, port)) == 0
+
+
 def free_ports():
-    print("[sweeps] Ensuring ports 31020, 31021, and 31022 are free...")
-    fuser = shutil.which("fuser")
-    if fuser:
-        subprocess.run([fuser, "-k", "-n", "tcp", "31020", "31021", "31022"], check=False)
-    pkill = shutil.which("pkill")
-    if pkill:
-        for pattern in ("sglang.launch_server", "sglang.srt", "sglang.bench_serving"):
-            subprocess.run([pkill, "-9", "-f", pattern], check=False)
-    time.sleep(2)
+    ports = _configured_sweep_ports()
+    occupied = [port for port in ports if _port_has_listener(port)]
+    if occupied:
+        raise RuntimeError(
+            "Refusing to terminate external processes on occupied sweep ports: "
+            + ", ".join(str(port) for port in occupied)
+        )
+    print(
+        "[sweeps] Verified configured sweep ports are free: "
+        + ", ".join(str(port) for port in ports)
+    )
 
 def run_pipeline(
     scenario_key,
@@ -1051,8 +2812,9 @@ def run_pipeline(
     run_name = f"sweep_{scenario_key}_{method_key}_point_{point_val}"
     run_root = COMPARE_ROOT / run_name
     
-    env = dict(ENV_DEFAULTS)
-    env.update(os.environ)
+    env, point_num_prompts, point_request_rate = build_point_workload_env(
+        scenario_key, method_key, point_val
+    )
     
     env["RUN_ROOT"] = str(run_root)
     env["ACTUAL_DIR"] = str(run_root / "actual")
@@ -1069,10 +2831,26 @@ def run_pipeline(
     actual_stale = is_actual_config_stale(run_root, env)
     aic_stale = is_aic_config_stale(run_root, env)
 
-    # Honor user-specified SKIP_* environment variables if explicitly set,
-    # otherwise default to skipping only if existing data files are complete, config is matching, and force_recollect is false.
+    if (
+        existing_actual
+        and os.environ.get("SKIP_COLLECT") == "1"
+        and not force_recollect
+        and workload_text_validation_applicable(env, phase="actual")
+        and not workload_text_guard_matches(run_root, "actual", env)
+    ):
+        print(
+            f"[sweeps] Refusing to reuse {run_root.name}: SKIP_COLLECT=1 but "
+            "the actual stream-text guard is missing, failed, or belongs to "
+            "another workload. Recollection is required."
+        )
+        return None
+
+    # Honor an explicit SKIP_COLLECT=1 as a hard no-recollection contract.
+    # Config staleness still forces replay/compare regeneration below, but must
+    # not silently turn a reuse-only refresh into a physical SGLang collection.
+    # FORCE_RECOLLECT remains the sole override for an explicit skip.
     if "SKIP_COLLECT" in os.environ:
-        env["SKIP_COLLECT"] = "0" if (force_recollect or actual_stale) else os.environ["SKIP_COLLECT"]
+        env["SKIP_COLLECT"] = "0" if force_recollect else os.environ["SKIP_COLLECT"]
     else:
         env["SKIP_COLLECT"] = "1" if (existing_actual and not force_recollect and not actual_stale) else "0"
 
@@ -1087,18 +2865,15 @@ def run_pipeline(
         env["SKIP_AIC_REPLAY"] = "1" if (existing_actual and existing_aic and not force_recollect and env["SKIP_COLLECT"] == "1" and not aic_stale) else "0"
     
     env["WORKLOAD_MODE"] = method["workload_mode"]
-    env["GENERATE_INPUT_LEN"] = str(scenario["input_len"])
-    env["GENERATE_OUTPUT_LEN"] = str(scenario["output_len"])
-    env["GENERATE_SHARED_PREFIX_LEN"] = str(scenario["prefix_len"])
-    
+
     if method_key == "single_batch":
         env["BATCH_SIZE"] = str(point_val)
         env["GENERATE_BATCH_SIZE"] = str(point_val)
     else:  # rps
         env["REQUEST_RATE"] = str(point_val)
-        # Scale NUM_PROMPTS dynamically with request rate to ensure the system runs for at least 30 seconds
-        # and reaches a steady state under load (capped at 120 to keep physical GPU compute times reasonable).
-        env["NUM_PROMPTS"] = str(min(120, max(30, int(point_val * 30))))
+        # Legacy scenarios scale request count with RPS; canonical GSP scenarios
+        # keep one fixed request set across points and only scale arrival time.
+        env["NUM_PROMPTS"] = str(point_num_prompts)
         # For bench_serving we want to generate prompts of input_len and output_len
         env["RANDOM_INPUT_LEN"] = str(scenario["input_len"])
         env["RANDOM_OUTPUT_LEN"] = str(scenario["output_len"])
@@ -1179,6 +2954,40 @@ def run_pipeline(
         duration = time.time() - start_time
         print(f"[sweeps] Completed in {duration:.1f}s with code {res.returncode}")
 
+        guard_records = record_pipeline_workload_text_guards(
+            run_root, env, returncode=res.returncode
+        )
+        if res.returncode == WORKLOAD_TEXT_RETRY_EXIT_CODE:
+            retryable_guard = next(
+                (
+                    guard
+                    for _, guard in guard_records
+                    if guard.get("retryable") and not guard.get("passed")
+                ),
+                None,
+            )
+            if retryable_guard and advance_workload_content_candidate(run_root, env):
+                if not ensure_raw_lead_point(scenario_key, method_key, point_val):
+                    print(
+                        "[sweeps] Replacement workload failed raw validation; "
+                        "the point will not enter HiSim replay."
+                    )
+                    return None
+                return run_pipeline(
+                    scenario_key,
+                    method_key,
+                    point_val,
+                    mape_use_raw=mape_use_raw,
+                    raw_lead_ready=True,
+                    raw_lead_refreshed=True,
+                )
+            print(
+                "[sweeps] Stream-text validation failed without a usable "
+                "retryable guard or exhausted the candidate limit."
+            )
+            print(f"[sweeps] Run log tail:\n" + "\n".join(res.stdout.splitlines()[-40:]))
+            return None
+
         if res.returncode != 0:
             print(f"[sweeps] Error: run_align_pipeline.sh failed with returncode {res.returncode}!")
             print(f"[sweeps] Run log tail:\n" + "\n".join(res.stdout.splitlines()[-40:]))
@@ -1193,6 +3002,27 @@ def run_pipeline(
             print(f"[sweeps] Error: selected AIC MAPE JSON missing at {aic_mape_json_path}!")
             print(f"[sweeps] Run log tail:\n" + "\n".join(res.stdout.splitlines()[-40:]))
             return None
+
+        if is_generated_shared_prefix_scenario(scenario_key):
+            from gsp_workload_diagnostics import build_diagnostics
+
+            diagnostics = build_diagnostics(
+                Path(env["CANONICAL_WORKLOAD_PATH"]),
+                run_root / "hisim_real" / "iteration.jsonl",
+                run_root / "hisim_aic" / "iteration.jsonl",
+            )
+            diagnostics_path = run_root / "compare_aic" / "gsp_workload_diagnostics.json"
+            diagnostics_path.parent.mkdir(parents=True, exist_ok=True)
+            diagnostics_path.write_text(
+                json.dumps(diagnostics, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            if gsp_session_group_uniqueness_failed(diagnostics):
+                raise RuntimeError(
+                    "session prefix workload produced duplicate groups in measured "
+                    "decode batches: violation_count="
+                    f"{diagnostics.get('session_group_uniqueness_violation_count')}"
+                )
         
         with mape_json_path.open("r") as f:
             return json.load(f)
@@ -1554,6 +3384,308 @@ def load_existing_named_mape_results(
     return results
 
 
+def build_fixed_schedule_batch_diagnostics(
+    method_keys,
+    scenario_keys,
+    sweep_points,
+) -> dict:
+    records = []
+    if "rps" not in method_keys:
+        return {
+            "schema": "hisim_fixed_schedule_batch_diagnostics.v1",
+            "compare_root": str(COMPARE_ROOT),
+            "records": records,
+        }
+
+    mismatch_keys = (
+        "strict_mismatch_count",
+        "batch_index_mismatch_count",
+        "rank_mismatch_count",
+        "mode_mismatch_count",
+        "rid_list_mismatch_count",
+        "shape_mismatch_count",
+        "order_mismatch_count",
+    )
+    for scenario_key in scenario_keys:
+        for pt in sweep_points:
+            run_root = COMPARE_ROOT / f"sweep_{scenario_key}_rps_point_{pt}"
+            summary_path = run_root / "compare_aic" / "summary.json"
+            batch_path = run_root / "compare_aic" / "batch_compare.jsonl"
+            if not summary_path.exists() or not batch_path.exists():
+                continue
+            try:
+                summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                batch_rows = [
+                    json.loads(line)
+                    for line in batch_path.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+            except Exception:
+                continue
+
+            actual_count = int(summary.get("actual_batch_count") or 0)
+            hisim_count = int(summary.get("hisim_batch_count") or 0)
+            exact_schedule = (
+                actual_count > 0
+                and actual_count == hisim_count
+                and all(int(summary.get(key) or 0) == 0 for key in mismatch_keys)
+            )
+            by_mode = {}
+            for mode in ("EXTEND", "DECODE"):
+                mode_rows = [row for row in batch_rows if row.get("mode_actual") == mode]
+                actual_total = sum(
+                    float(row.get("actual_duration_s") or 0.0) for row in mode_rows
+                )
+                predicted_total = sum(
+                    float(row.get("hisim_duration_s") or 0.0) for row in mode_rows
+                )
+                by_mode[mode] = {
+                    "batch_count": len(mode_rows),
+                    "actual_total_s": actual_total,
+                    "aic_total_s": predicted_total,
+                    "total_mape_percent": (
+                        abs(predicted_total - actual_total) / actual_total * 100.0
+                        if exact_schedule and actual_total > 0
+                        else None
+                    ),
+                    "aic_over_actual_ratio": (
+                        predicted_total / actual_total
+                        if exact_schedule and actual_total > 0
+                        else None
+                    ),
+                }
+
+            actual_total = float(summary.get("actual_total_batch_time_s") or 0.0)
+            predicted_total = float(summary.get("hisim_total_batch_time_s") or 0.0)
+            records.append(
+                {
+                    "scenario": scenario_key,
+                    "point": pt,
+                    "exact_schedule": exact_schedule,
+                    "semantic_status": "exact" if exact_schedule else "mismatch",
+                    "actual_batch_count": actual_count,
+                    "aic_batch_count": hisim_count,
+                    "mismatch_counts": {
+                        key: int(summary.get(key) or 0) for key in mismatch_keys
+                    },
+                    "batch_total_mape_percent": (
+                        abs(predicted_total - actual_total) / actual_total * 100.0
+                        if exact_schedule and actual_total > 0
+                        else None
+                    ),
+                    "batch_aic_over_actual_ratio": (
+                        predicted_total / actual_total
+                        if exact_schedule and actual_total > 0
+                        else None
+                    ),
+                    "modes": by_mode,
+                }
+            )
+    return {
+        "schema": "hisim_fixed_schedule_batch_diagnostics.v1",
+        "compare_root": str(COMPARE_ROOT),
+        "records": records,
+    }
+
+
+def generate_fixed_schedule_batch_markdown(summary: dict) -> str:
+    records = summary.get("records") or []
+    if not records:
+        return "`N/A`: fixed-schedule batch diagnostics are not available.\n\n"
+    md = "#### Auxiliary Fixed-Schedule Batch Timing\n\n"
+    md += (
+        "This auxiliary view fixes the real batch count, mode, rid list, shape, and "
+        "order, then compares only AIC batch durations. It is an operator/timing "
+        "control experiment, not request-level accuracy; TTFT, TPOT, E2E, throughput, "
+        "and request-level MAPE are intentionally excluded.\n\n"
+    )
+    md += (
+        "| Scenario | Point | Batch total | AIC/actual | EXTEND | DECODE | Semantic |\n"
+    )
+    md += "|:---|---:|---:|---:|---:|---:|:---|\n"
+    records = sorted(
+        records,
+        key=lambda row: (
+            float(row.get("batch_total_mape_percent"))
+            if is_finite_number(row.get("batch_total_mape_percent"))
+            else float("-inf")
+        ),
+        reverse=True,
+    )
+    for row in records:
+        modes = row.get("modes") or {}
+        ratio = row.get("batch_aic_over_actual_ratio")
+        ratio_cell = "`N/A`" if not is_finite_number(ratio) else f"`{float(ratio):.3f}x`"
+        md += (
+            f"| {SCENARIOS[row['scenario']]['name']} | `{row['point']}` | "
+            f"{_fmt_mape_percent(row.get('batch_total_mape_percent'))} | "
+            f"{ratio_cell} | "
+            f"{_fmt_mape_percent((modes.get('EXTEND') or {}).get('total_mape_percent'))} | "
+            f"{_fmt_mape_percent((modes.get('DECODE') or {}).get('total_mape_percent'))} | "
+            f"`{row.get('semantic_status', 'N/A')}` |\n"
+        )
+    return md + "\n"
+
+
+def generate_acc_timing_impact_markdown(
+    acc_results: dict,
+    hisim_results: dict,
+    aic_server_results: dict,
+    method_key: str,
+    scenario_keys,
+    sweep_points,
+) -> str:
+    rows = []
+    for scenario_key in scenario_keys:
+        for pt in sweep_points:
+            aic_run = acc_reference_result(
+                acc_results,
+                aic_server_results,
+                method_key,
+                scenario_key,
+                pt,
+            )
+            no_aic_run = (
+                hisim_results.get(method_key, {})
+                .get(scenario_key, {})
+                .get(str(pt))
+            )
+            aic_mape = (aic_run or {}).get("mean_mape_percent")
+            no_aic_mape = (no_aic_run or {}).get("mean_mape_percent")
+            if not is_finite_number(aic_mape) and not is_finite_number(no_aic_mape):
+                continue
+            delta = (
+                float(aic_mape) - float(no_aic_mape)
+                if is_finite_number(aic_mape) and is_finite_number(no_aic_mape)
+                else None
+            )
+            rows.append((scenario_key, pt, aic_mape, no_aic_mape, delta))
+    if not rows:
+        return "`N/A`: ACC timing-impact diagnostics are not available.\n\n"
+
+    no_aic_label = (
+        "ACC with actual batch durations"
+        if method_key == "rps"
+        else "Raw vs non-AIC server replay"
+    )
+    md = "#### ACC AIC Timing Impact\n\n"
+    md += (
+        f"The `{no_aic_label}` column is the non-AIC line already used by the ACC "
+        "report. The signed delta is a routing signal for investigation, not an "
+        "additive error decomposition.\n\n"
+    )
+    md += (
+        f"| Scenario | Point | ACC HiSim+AIC | {no_aic_label} | Signed delta |\n"
+    )
+    md += "|:---|---:|---:|---:|---:|\n"
+    rows.sort(
+        key=lambda item: float(item[2]) if is_finite_number(item[2]) else float("-inf"),
+        reverse=True,
+    )
+    for scenario_key, pt, aic_mape, no_aic_mape, delta in rows:
+        delta_cell = (
+            "`N/A`" if not is_finite_number(delta) else f"`{float(delta):+.2f} pp`"
+        )
+        md += (
+            f"| {SCENARIOS[scenario_key]['name']} | `{pt}` | "
+            f"{_fmt_mape_percent(aic_mape)} | {_fmt_mape_percent(no_aic_mape)} | "
+            f"{delta_cell} |\n"
+        )
+    return md + "\n"
+
+
+TRACE_CORE_MISMATCH_KEYS = (
+    "strict_mismatch_count",
+    "batch_index_mismatch_count",
+    "rank_mismatch_count",
+    "mode_mismatch_count",
+    "rid_list_mismatch_count",
+    "shape_mismatch_count",
+    "order_mismatch_count",
+    "output_length_mismatch_count",
+)
+
+
+def _trace_core_status(summary: dict) -> str:
+    actual_count = int(summary.get("actual_batch_count") or 0)
+    hisim_count = int(summary.get("hisim_batch_count") or 0)
+    exact = (
+        actual_count > 0
+        and actual_count == hisim_count
+        and all(int(summary.get(key) or 0) == 0 for key in TRACE_CORE_MISMATCH_KEYS)
+    )
+    return "exact" if exact else "mismatch"
+
+
+def _duration_source_label(summary: dict) -> str:
+    counts = summary.get("actual_batch_duration_source_counts") or {}
+    if not isinstance(counts, dict) or not counts:
+        return "N/A"
+    return ", ".join(f"{key}:{value}" for key, value in sorted(counts.items()))
+
+
+def generate_trace_semantic_health_markdown(
+    method_key: str,
+    scenario_keys,
+    sweep_points,
+) -> str:
+    rows = []
+    for scenario_key in scenario_keys:
+        for pt in sweep_points:
+            run_root = COMPARE_ROOT / f"sweep_{scenario_key}_{method_key}_point_{pt}"
+            summaries = {}
+            for label, compare_dir in (
+                ("HiSim", "compare_semantic_two_axis"),
+                ("AIC", "compare_aic"),
+            ):
+                path = run_root / compare_dir / "summary.json"
+                if path.exists():
+                    try:
+                        summaries[label] = json.loads(path.read_text(encoding="utf-8"))
+                    except Exception:
+                        pass
+            if not summaries:
+                continue
+            base = summaries.get("HiSim") or summaries.get("AIC") or {}
+            rows.append((scenario_key, pt, summaries, _duration_source_label(base)))
+    if not rows:
+        return "`N/A`: trace semantic diagnostics are not available.\n\n"
+
+    md = "#### Trace Semantic Health\n\n"
+    md += (
+        "This table checks whether replay reproduces batch count, mode, rid list, "
+        "shape, order, rank, and output length. Predictor child-event observability "
+        "warnings are not treated as scheduler mismatches. Request-level replay MAPE "
+        "is intentionally omitted because it is not the ACC metric contract.\n\n"
+    )
+    md += (
+        "| Scenario | Point | HiSim batches | HiSim core semantic | AIC batches | "
+        "AIC core semantic | Actual timing source |\n"
+    )
+    md += "|:---|---:|---:|:---|---:|:---|:---|\n"
+    for scenario_key, pt, summaries, duration_source in rows:
+        hisim = summaries.get("HiSim") or {}
+        aic = summaries.get("AIC") or {}
+        hisim_batches = (
+            f"{int(hisim.get('actual_batch_count') or 0)}/"
+            f"{int(hisim.get('hisim_batch_count') or 0)}"
+            if hisim
+            else "N/A"
+        )
+        aic_batches = (
+            f"{int(aic.get('actual_batch_count') or 0)}/"
+            f"{int(aic.get('hisim_batch_count') or 0)}"
+            if aic
+            else "N/A"
+        )
+        md += (
+            f"| {SCENARIOS[scenario_key]['name']} | `{pt}` | `{hisim_batches}` | "
+            f"`{_trace_core_status(hisim) if hisim else 'N/A'}` | `{aic_batches}` | "
+            f"`{_trace_core_status(aic) if aic else 'N/A'}` | `{duration_source}` |\n"
+        )
+    return md + "\n"
+
+
 def ensure_raw_server_aic_compare_results(method_keys, scenario_keys, sweep_points) -> None:
     if "rps" not in method_keys:
         return
@@ -1619,7 +3751,9 @@ def acc_bench_result_available(run_root: Path) -> bool:
     return existing_acc_bench_result_path(run_root) is not None
 
 
-def acc_bench_result_matches_raw_lead(run_root: Path, report: dict) -> bool:
+def acc_bench_result_matches_raw_lead(
+    run_root: Path, report: dict, workload_env: dict | None = None
+) -> bool:
     artifacts = report.get("artifacts") or {}
     raw_path = str(run_root / "raw_sglang" / "client_metrics.jsonl")
     dataset_path = str(run_root / "bench_serving_dataset.jsonl")
@@ -1627,6 +3761,24 @@ def acc_bench_result_matches_raw_lead(run_root: Path, report: dict) -> bool:
     dataset = report.get("dataset") or {}
     if str(raw_artifact) != raw_path or str(dataset.get("path")) != dataset_path:
         return False
+    expected_workload_sha = workload_sha256(Path(dataset_path))
+    if workload_env and workload_env.get("CANONICAL_WORKLOAD_PATH") and not expected_workload_sha:
+        return False
+    if expected_workload_sha and dataset.get("workload_sha256") != expected_workload_sha:
+        return False
+    if workload_env and not workload_manifest_matches_env(
+        Path(dataset_path), workload_env
+    ):
+        return False
+    if workload_env:
+        if (
+            not workload_env.get("CANONICAL_WORKLOAD_PATH")
+            and str(dataset.get("token_base"))
+            != str(workload_env.get("GENERATE_TOKEN_BASE", "1000"))
+        ):
+            return False
+        if not workload_text_guard_matches(run_root, "raw", workload_env):
+            return False
 
     command_manifest = _load_json_file(run_root / ACC_BENCH_DIR / "run_commands.json") or {}
     if command_manifest.get("schema") != "hisim_acc_bench_run_commands.v2":
@@ -1666,9 +3818,19 @@ def acc_bench_result_matches_raw_lead(run_root: Path, report: dict) -> bool:
     return True
 
 
-def acc_bench_workload(method_key: str, point_val: int) -> tuple[int, float]:
+def acc_bench_workload(
+    method_key: str,
+    point_val: int,
+    *,
+    scenario_key: str | None = None,
+) -> tuple[int, float]:
     if method_key == "single_batch":
         return int(point_val), float("inf")
+    if scenario_key is not None and is_generated_shared_prefix_scenario(scenario_key):
+        num_prompts, _, _ = generated_shared_prefix_shape(
+            scenario_key, method_key, point_val
+        )
+        return num_prompts, float(point_val)
     return min(120, max(30, int(point_val * 30))), float(point_val)
 
 
@@ -1681,19 +3843,20 @@ def run_acc_bench_point(scenario_key: str, method_key: str, point_val: int) -> d
     force_acc = env_enabled("FORCE_ACC_BENCH")
     hisim_only = env_enabled("ACC_BENCH_HISIM_ONLY")
 
-    env = dict(ENV_DEFAULTS)
-    env.update(os.environ)
+    env, _, _ = build_point_workload_env(scenario_key, method_key, point_val)
     env["RUN_ROOT"] = str(run_root)
     env["WORKLOAD_MODE"] = "bench_serving"
     env["GENERATE_INPUT_LEN"] = str(scenario["input_len"])
     env["GENERATE_OUTPUT_LEN"] = str(scenario["output_len"])
     env["GENERATE_SHARED_PREFIX_LEN"] = str(scenario["prefix_len"])
-    num_prompts, request_rate = acc_bench_workload(method_key, point_val)
+    num_prompts, request_rate = acc_bench_workload(
+        method_key, point_val, scenario_key=scenario_key
+    )
 
     if existing_result_path and not force_recollect and not force_acc:
         with existing_result_path.open("r", encoding="utf-8") as f:
             existing_report = json.load(f)
-        if acc_bench_result_matches_raw_lead(run_root, existing_report):
+        if acc_bench_result_matches_raw_lead(run_root, existing_report, env):
             print(
                 f"[sweeps] Skipping ACC bench: Scenario {scenario_key} | "
                 f"Method {method_key} | Point {point_val} (raw lead result exists)."
@@ -1705,16 +3868,50 @@ def run_acc_bench_point(scenario_key: str, method_key: str, point_val: int) -> d
         )
 
     reuse_raw_path = None
-    if (
+    reuse_raw_enabled = (
         env_enabled("ACC_BENCH_REUSE_RAW", "1")
         and not env_enabled("ACC_BENCH_FORCE_RAW", "0")
-    ):
+    )
+    if reuse_raw_enabled:
         reuse_raw_path = reusable_raw_sglang_metrics_path(
             run_root,
             input_len=int(scenario["input_len"]),
             output_len=int(scenario["output_len"]),
             num_prompts=num_prompts,
+            workload_path=(
+                Path(env["CANONICAL_WORKLOAD_PATH"])
+                if env.get("CANONICAL_WORKLOAD_PATH")
+                else None
+            ),
+            workload_env=env,
         )
+    explicit_reuse_raw = (
+        os.environ.get("ACC_BENCH_REUSE_RAW") == "1"
+        and not env_enabled("ACC_BENCH_FORCE_RAW", "0")
+        and not force_recollect
+    )
+    if explicit_reuse_raw and reuse_raw_path is None:
+        candidate = run_root / "raw_sglang" / "client_metrics.jsonl"
+        candidate_dataset = raw_lead_dataset_path(run_root)
+        canonical_required = bool(env.get("CANONICAL_WORKLOAD_PATH"))
+        if (
+            not canonical_required
+            and not workload_text_validation_applicable(env, phase="raw")
+            and candidate.is_file()
+            and candidate.stat().st_size > 0
+            and candidate_dataset is not None
+        ):
+            reuse_raw_path = candidate
+            print(
+                "[sweeps] Reusing canonical raw metrics under explicit "
+                f"ACC_BENCH_REUSE_RAW=1 despite legacy metadata: {candidate}"
+            )
+        else:
+            print(
+                "[sweeps] ACC raw baseline is unavailable and physical real "
+                "collection is disabled by explicit ACC_BENCH_REUSE_RAW=1."
+            )
+            return None
     reuse_dataset_path = raw_lead_dataset_path(run_root) if reuse_raw_path is not None else None
 
     cmd = [
@@ -1739,6 +3936,36 @@ def run_acc_bench_point(scenario_key: str, method_key: str, point_val: int) -> d
         "--request-rate",
         "inf" if request_rate == float("inf") else str(request_rate),
     ]
+    if env.get("CANONICAL_WORKLOAD_PATH"):
+        cmd.extend(
+            [
+                "--workload-path",
+                env["CANONICAL_WORKLOAD_PATH"],
+                "--order-policy",
+                env["GSP_ORDER_POLICY"],
+                "--num-groups",
+                env["GSP_NUM_GROUPS"],
+                "--prompts-per-group",
+                env["GSP_PROMPTS_PER_GROUP"],
+                "--content-seed",
+                env["GSP_CONTENT_SEED"],
+                "--order-seed",
+                env["GSP_ORDER_SEED"],
+                "--arrival-seed",
+                env["GSP_ARRIVAL_SEED"],
+            ]
+        )
+    if (
+        is_generated_shared_prefix_scenario(scenario_key)
+        and env.get("GSP_SESSION_PREFIX_PREWARM") == "1"
+    ):
+            cmd.extend(
+                [
+                    "--session-prefix-prewarm",
+                    "--session-prefix-warmup-rid-prefix",
+                    env["GSP_SESSION_PREFIX_WARMUP_RID_PREFIX"],
+                ]
+            )
     if reuse_raw_path is not None:
         cmd.extend(["--reuse-raw-output", str(reuse_raw_path)])
     if reuse_dataset_path is not None:
@@ -1925,16 +4152,12 @@ def _fmt_ms_signed(value) -> str:
     return "`N/A`" if value is None else f"`{value:+.2f}`"
 
 
-def _fmt_percent(value) -> str:
-    return "`N/A`" if value is None else f"`{value:.0%}`"
-
-
 def _fmt_mape_percent(value) -> str:
     return "`N/A`" if not is_finite_number(value) else f"`{float(value):.2f}%`"
 
 
-def _fmt_share(value) -> str:
-    return "`N/A`" if value is None else f"{value:.0%}"
+def _fmt_count(value) -> str:
+    return "`N/A`" if not is_finite_number(value) else f"`{int(value)}`"
 
 
 def _safe_nested(data: dict, *keys):
@@ -1958,6 +4181,92 @@ def load_error_attribution(run_root: Path, *, aic: bool = False) -> dict | None:
         return None
 
 
+def load_single_batch_profile_operator_signal(
+    run_root: Path,
+    *,
+    request_count: int,
+) -> dict | None:
+    """Build a per-request operator gap from profiled GPU kernels and AIC ops.
+
+    Single-batch trace collection can intentionally run without CUDA-event batch
+    timing.  In that case ``batch_compare.actual_duration_s`` is host wall time
+    and must not drive the top-level operator contribution.  The op-breakdown
+    artifact has a like-for-like GPU view instead: AIC-aligned SGLang profiler
+    kernels versus captured AIC operator latency.
+    """
+    path = (
+        run_root
+        / "compare_aic"
+        / "op_breakdown_visual"
+        / "aic_sglang_op_breakdown.json"
+    )
+    if request_count <= 0 or not path.exists():
+        return None
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+
+    sglang_stages = _safe_nested(data, "sglang", "stages") or {}
+    aic_stages = _safe_nested(data, "aic", "stages") or {}
+    stage_details = {}
+    sglang_total_ms = 0.0
+    aic_total_ms = 0.0
+    for stage in ("prefill_sum", "decode_avg_per_token"):
+        sglang = sglang_stages.get(stage) or {}
+        aic = aic_stages.get(stage) or {}
+        sglang_ms = sglang.get("aic_aligned_total_ms")
+        aic_ms = aic.get("total_ms")
+        if not is_finite_number(sglang_ms) or not is_finite_number(aic_ms):
+            continue
+
+        weight = 1
+        if stage == "decode_avg_per_token":
+            sglang_weight = sglang.get("decode_weight")
+            aic_weight = aic.get("decode_weight")
+            if (
+                not is_finite_number(sglang_weight)
+                or not is_finite_number(aic_weight)
+                or int(sglang_weight) <= 0
+                or int(sglang_weight) != int(aic_weight)
+            ):
+                return None
+            weight = int(sglang_weight)
+
+        weighted_sglang_ms = float(sglang_ms) * weight
+        weighted_aic_ms = float(aic_ms) * weight
+        sglang_total_ms += weighted_sglang_ms
+        aic_total_ms += weighted_aic_ms
+        stage_details[stage] = {
+            "weight": weight,
+            "sglang_ms": float(sglang_ms),
+            "aic_ms": float(aic_ms),
+            "sglang_weighted_ms": weighted_sglang_ms,
+            "aic_weighted_ms": weighted_aic_ms,
+            "aic_minus_sglang_weighted_ms": weighted_aic_ms
+            - weighted_sglang_ms,
+        }
+
+    if not stage_details:
+        return None
+    signed_gap_per_request_ms = (aic_total_ms - sglang_total_ms) / request_count
+    return {
+        "operator_contribution_source": (
+            "torch_profiler_gpu_kernel+aic_op_breakdown"
+        ),
+        "operator_profile_request_count": request_count,
+        "operator_profile_sglang_total_per_request_ms": (
+            sglang_total_ms / request_count
+        ),
+        "operator_profile_aic_total_per_request_ms": aic_total_ms / request_count,
+        "operator_profile_gap_per_request_signed_ms": signed_gap_per_request_ms,
+        "operator_gap_per_request_abs_ms": abs(signed_gap_per_request_ms),
+        "operator_profile_stage_details": stage_details,
+        "operator_profile_artifact": str(path),
+    }
+
+
 def _attribution_point_row(data: dict, *, point: int) -> dict:
     layers = data.get("layers") or {}
     values = data.get("visualization_values_ms") or {}
@@ -1977,6 +4286,7 @@ def _attribution_point_row(data: dict, *, point: int) -> dict:
         "test_jitter_ttft_abs_ms": values.get("raw_actual_ttft_delta_abs"),
         "test_raw_actual_mean_mape_percent": test.get("raw_vs_actual_mean_mape_percent"),
         "serving_residual_abs_ms": values.get("serving_first_token_boundary_residual_abs"),
+        "matched_request_count": serving.get("matched_request_count"),
         "serving_first_ready_coverage": serving.get("first_token_ready_coverage"),
         "serving_first_sent_coverage": serving.get("first_token_sent_coverage"),
         "serving_ingress_ms": serving.get("mean_client_to_server_ingress_ms"),
@@ -1991,17 +4301,44 @@ def _attribution_point_row(data: dict, *, point: int) -> dict:
         "operator_batch_duration_reliability": operator.get("batch_duration_reliability"),
         "operator_aic_skipping_interpolation_count": operator.get("aic_skipping_interpolation_count"),
         "operator_aic_oom_warning_count": operator.get("aic_oom_warning_count"),
-        "actual_vs_prediction_mean_mape_percent": _mean_or_none(actual_vs_pred_vals),
+        "trace_actual_vs_prediction_mean_mape_percent": _mean_or_none(
+            actual_vs_pred_vals
+        ),
     }
 
 
-def build_sweep_error_attribution_summary(method_keys, scenario_keys, sweep_points) -> dict:
+def build_sweep_error_attribution_summary(
+    method_keys,
+    scenario_keys,
+    sweep_points,
+    *,
+    acc_results: dict | None = None,
+    aic_server_results: dict | None = None,
+) -> dict:
+    acc_results = acc_results or load_existing_acc_bench_results(
+        method_keys,
+        scenario_keys,
+        sweep_points,
+    )
+    if aic_server_results is None:
+        _, aic_server_results = load_acc_report_series(
+            method_keys,
+            scenario_keys,
+            sweep_points,
+        )
     records: list[dict] = []
     aggregates: list[dict] = []
     for method_key in method_keys:
         for scenario_key in scenario_keys:
             for pt in sweep_points:
                 run_root = COMPARE_ROOT / f"sweep_{scenario_key}_{method_key}_point_{pt}"
+                acc_reference = acc_reference_result(
+                    acc_results,
+                    aic_server_results,
+                    method_key,
+                    scenario_key,
+                    pt,
+                )
                 for aic in (False, True):
                     data = load_error_attribution(run_root, aic=aic)
                     if not data:
@@ -2013,8 +4350,40 @@ def build_sweep_error_attribution_summary(method_keys, scenario_keys, sweep_poin
                             "scenario": scenario_key,
                             "scenario_name": SCENARIOS[scenario_key]["name"],
                             "compare_dir": selected_compare_dir(aic),
+                            "acc_mean_mape_percent": (
+                                (acc_reference or {}).get("mean_mape_percent")
+                            ),
+                            "acc_metric_mape_percent": {
+                                key: (value or {}).get("mape_percent")
+                                for key, value in ((acc_reference or {}).get("metrics") or {}).items()
+                                if isinstance(value, dict)
+                            },
                         }
                     )
+                    if method_key == "single_batch":
+                        row["operator_host_batch_gap_per_request_abs_ms"] = row.get(
+                            "operator_gap_per_request_abs_ms"
+                        )
+                        profile_signal = None
+                        if row.get("prediction") == "hisim_aic":
+                            request_count = row.get("matched_request_count")
+                            if not is_finite_number(request_count) or int(request_count) <= 0:
+                                request_count = pt
+                            profile_signal = load_single_batch_profile_operator_signal(
+                                run_root,
+                                request_count=int(request_count),
+                            )
+                        if profile_signal:
+                            row.update(profile_signal)
+                        elif row.get("operator_batch_duration_reliability") == "host_timing_only":
+                            row["operator_gap_per_request_abs_ms"] = None
+                            row["operator_contribution_source"] = (
+                                "unavailable_host_batch_timing_excluded"
+                            )
+                    elif row.get("operator_batch_duration_reliability"):
+                        row["operator_contribution_source"] = (
+                            f"batch_compare:{row['operator_batch_duration_reliability']}"
+                        )
                     records.append(row)
 
     for method_key in method_keys:
@@ -2084,136 +4453,68 @@ def build_sweep_error_attribution_summary(method_keys, scenario_keys, sweep_poin
                         "operator_aic_oom_warning_count": _mean_or_none(
                             [r.get("operator_aic_oom_warning_count") for r in rows]
                         ),
-                        "actual_vs_prediction_mean_mape_percent": _mean_or_none(
-                            [r.get("actual_vs_prediction_mean_mape_percent") for r in rows]
+                        "trace_actual_vs_prediction_mean_mape_percent": _mean_or_none(
+                            [
+                                r.get("trace_actual_vs_prediction_mean_mape_percent")
+                                for r in rows
+                            ]
+                        ),
+                        "acc_mean_mape_percent": _mean_or_none(
+                            [r.get("acc_mean_mape_percent") for r in rows]
                         ),
                     }
                 )
 
     return {
-        "schema": "hisim_sweep_error_attribution.v1",
+        "schema": "hisim_sweep_error_attribution.v2",
         "compare_root": str(COMPARE_ROOT),
         "records": records,
         "aggregates": aggregates,
     }
 
 
-def layer_signal_specs(method_key: str) -> list[tuple[str, str, str]]:
-    specs = [
-        ("test_jitter_ttft_abs_ms", "Test jitter", "#7f7f7f"),
-    ]
-    if method_key != "single_batch":
-        specs.append(("serving_residual_abs_ms", "Serving residual", "#ff7f0e"))
-    specs.extend(
-        [
-            ("scheduling_queue_admission_ms", "Scheduling", "#1f77b4"),
-            ("operator_gap_per_request_abs_ms", "Operator gap", "#2ca02c"),
-        ]
-    )
-    return specs
-
-
 def layer_contribution_predictions() -> tuple[tuple[str, str], ...]:
     return (("hisim_aic", "AIC-HiSim"),)
-
-
-def layer_signal_values(row: dict, method_key: str) -> list[tuple[str, str, float | None]]:
-    values = []
-    for key, label, _ in layer_signal_specs(method_key):
-        raw = row.get(key)
-        value = float(raw) if is_finite_number(raw) else None
-        values.append((key, label, value))
-    return values
-
-
-def layer_signal_shares(row: dict, method_key: str) -> dict[str, float | None]:
-    values = layer_signal_values(row, method_key)
-    total = sum(float(value) for _, _, value in values if value is not None and value > 0)
-    if total <= 0:
-        return {key: None for key, _, _ in values}
-    return {
-        key: (float(value) / total if value is not None and value > 0 else 0.0)
-        for key, _, value in values
-    }
-
-
-def plot_sweep_error_attribution(summary: dict, output_png: Path, method_keys, scenario_keys) -> bool:
-    records = summary.get("records") or []
-    if not records:
-        return False
-    fig, axes = plt.subplots(
-        len(method_keys),
-        1,
-        figsize=(max(14, len(scenario_keys) * 7.0), 5.2 * len(method_keys)),
-        squeeze=False,
-    )
-    for row_idx, method_key in enumerate(method_keys):
-        ax = axes[row_idx][0]
-        bars = []
-        labels = []
-        for scenario_key in scenario_keys:
-            scenario_records = [
-                item
-                for item in records
-                if item.get("method") == method_key and item.get("scenario") == scenario_key
-            ]
-            points = sorted({int(item.get("point")) for item in scenario_records if item.get("point") is not None})
-            for point in points:
-                for prediction, pred_label in layer_contribution_predictions():
-                    match = next(
-                        (
-                            item
-                            for item in scenario_records
-                            if item.get("point") == point and item.get("prediction") == prediction
-                        ),
-                        None,
-                    )
-                    if match:
-                        bars.append(match)
-                        labels.append(f"{scenario_key.upper()}-{point} {pred_label}")
-        if not bars:
-            ax.set_axis_off()
-            ax.set_title(f"{method_key.replace('_', ' ').title()} Per-Point Layer Signals (no data)")
-            continue
-        x_vals = list(range(len(bars)))
-        bottoms = [0.0] * len(bars)
-        for key, label, color in layer_signal_specs(method_key):
-            heights = [
-                float(item.get(key) or 0.0)
-                if is_finite_number(item.get(key))
-                else 0.0
-                for item in bars
-            ]
-            ax.bar(x_vals, heights, bottom=bottoms, label=label, color=color)
-            bottoms = [b + h for b, h in zip(bottoms, heights)]
-        ax.set_title(f"{method_key.replace('_', ' ').title()} Per-Point Layer Signals")
-        ax.set_ylabel("diagnostic signal (ms)")
-        ax.set_xticks(x_vals)
-        ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
-        ax.grid(axis="y", alpha=0.25)
-        ax.legend(loc="upper left", ncols=min(4, len(layer_signal_specs(method_key))), frameon=True)
-    fig.tight_layout()
-    fig.savefig(output_png, dpi=150)
-    plt.close(fig)
-    return True
 
 
 def generate_per_point_layer_markdown(summary: dict, method_keys, scenario_keys, sweep_points) -> str:
     records = summary.get("records") or []
     if not records:
         return ""
-    md = "## Per-Point Layer Contributions\n\n"
+    md = "## ACC-Driven Per-Point Diagnostic Signals\n\n"
     md += (
-        "Layer shares are computed independently for each point from positive "
-        "diagnostic signals. They are a localization aid, not an additive latency equation. "
-        "Rows show AIC-HiSim only; single-batch tables omit serving residuals because "
-        "that view uses `/generate` raw/replay metrics.\n\n"
+        "`ACC MAPE` is loaded from the same artifact and metric contract as "
+        "`sweep_acc_report.md`. The remaining columns are absolute diagnostic evidence; "
+        "they are not normalized into invented contribution percentages and are not "
+        "summed into an error equation. Rows show AIC-HiSim diagnostics only.\n\n"
     )
+    if "single_batch" in method_keys:
+        md += (
+            "For single-batch points, `Operator gap (profile GPU)` is computed from "
+            "AIC-aligned Torch Profiler CUDA-kernel totals versus the captured AIC "
+            "op breakdown: `abs(AIC - SGLang) / request`, with decode reconstructed "
+            "from `decode_avg_per_token * decode_weight`. Host-only batch timing is "
+            "explicitly excluded from this signal.\n\n"
+        )
     for method_key in method_keys:
-        specs = layer_signal_specs(method_key)
         md += f"### {method_key.replace('_', ' ').title()}\n\n"
-        header_cells = ["Scenario", "Point", "MAPE"] + [label for _, label, _ in specs] + ["Dominant"]
-        align_cells = [":---", "---:", "---:"] + ["---:"] * len(specs) + [":---"]
+        header_cells = [
+            "Scenario",
+            "Point",
+            "ACC MAPE",
+            "Raw/actual TTFT delta ms",
+        ]
+        if method_key != "single_batch":
+            header_cells.append("Serving boundary residual ms")
+        header_cells.extend(
+            [
+                "Queue admission ms",
+                "AIC timing gap/request ms",
+                "AIC interpolation misses",
+                "AIC OOM warnings",
+            ]
+        )
+        align_cells = [":---"] + ["---:"] * (len(header_cells) - 1)
         md += "| " + " | ".join(header_cells) + " |\n"
         md += "| " + " | ".join(align_cells) + " |\n"
         contribution_rows = []
@@ -2236,195 +4537,33 @@ def generate_per_point_layer_markdown(summary: dict, method_keys, scenario_keys,
                     contribution_rows.append((scenario_key, pt, row))
         contribution_rows.sort(
             key=lambda item: (
-                float(item[2].get("actual_vs_prediction_mean_mape_percent"))
-                if is_finite_number(item[2].get("actual_vs_prediction_mean_mape_percent"))
+                float(item[2].get("acc_mean_mape_percent"))
+                if is_finite_number(item[2].get("acc_mean_mape_percent"))
                 else float("-inf")
             ),
             reverse=True,
         )
         if not contribution_rows:
-            md += "| `N/A` |  | `N/A` | " + " | ".join("`N/A`" for _ in specs) + " | `N/A` |\n"
+            md += "| `N/A` | " + " | ".join("`N/A`" for _ in header_cells[1:]) + " |\n"
         for scenario_key, pt, row in contribution_rows:
-            shares = layer_signal_shares(row, method_key)
-            dominant = None
-            dominant_value = -1.0
-            label_by_key = {key: label for key, label, _ in specs}
-            for key, value in shares.items():
-                if value is not None and value > dominant_value:
-                    dominant = label_by_key.get(key, key)
-                    dominant_value = value
-
-            def cell(key: str) -> str:
-                if not is_finite_number(row.get(key)):
-                    return "`N/A`"
-                return f"`{_fmt_ms(row.get(key)).strip('`')} / {_fmt_share(shares.get(key))}`"
-
             row_cells = [
                 SCENARIOS[scenario_key]["name"],
                 f"`{pt}`",
-                _fmt_mape_percent(row.get("actual_vs_prediction_mean_mape_percent")),
+                _fmt_mape_percent(row.get("acc_mean_mape_percent")),
+                _fmt_ms(row.get("test_jitter_ttft_abs_ms")),
             ]
-            row_cells.extend(cell(key) for key, _, _ in specs)
-            row_cells.append(f"`{dominant or 'N/A'}`")
+            if method_key != "single_batch":
+                row_cells.append(_fmt_ms(row.get("serving_residual_abs_ms")))
+            row_cells.extend(
+                [
+                    _fmt_ms(row.get("scheduling_queue_admission_ms")),
+                    _fmt_ms(row.get("operator_gap_per_request_abs_ms")),
+                    _fmt_count(row.get("operator_aic_skipping_interpolation_count")),
+                    _fmt_count(row.get("operator_aic_oom_warning_count")),
+                ]
+            )
             md += "| " + " | ".join(row_cells) + " |\n"
         md += "\n"
-    return md
-
-
-def plot_sweep_error_attribution_aggregate(summary: dict, output_png: Path, method_keys, scenario_keys) -> bool:
-    aggregates = summary.get("aggregates") or []
-    if not aggregates:
-        return False
-
-    layers = [
-        ("test_jitter_ttft_abs_ms", "Test jitter", "#7f7f7f"),
-        ("serving_residual_abs_ms", "Serving residual", "#ff7f0e"),
-        ("scheduling_queue_admission_ms", "Scheduling", "#1f77b4"),
-        ("operator_gap_per_request_abs_ms", "Operator gap", "#2ca02c"),
-    ]
-    fig, axes = plt.subplots(
-        len(method_keys),
-        1,
-        figsize=(max(12, len(scenario_keys) * 3.4), 4.2 * len(method_keys)),
-        squeeze=False,
-    )
-    for row_idx, method_key in enumerate(method_keys):
-        ax = axes[row_idx][0]
-        bars = []
-        labels = []
-        for scenario_key in scenario_keys:
-            for prediction in ("hisim", "hisim_aic"):
-                match = next(
-                    (
-                        item
-                        for item in aggregates
-                        if item.get("method") == method_key
-                        and item.get("scenario") == scenario_key
-                        and item.get("prediction") == prediction
-                    ),
-                    None,
-                )
-                if match:
-                    bars.append(match)
-                    pred_label = "AIC" if prediction == "hisim_aic" else "HiSim"
-                    labels.append(f"{scenario_key.upper()} {pred_label}")
-        x_vals = list(range(len(bars)))
-        bottoms = [0.0] * len(bars)
-        for key, label, color in layers:
-            heights = [
-                float(item.get(key) or 0.0)
-                if is_finite_number(item.get(key))
-                else 0.0
-                for item in bars
-            ]
-            ax.bar(x_vals, heights, bottom=bottoms, label=label, color=color)
-            bottoms = [b + h for b, h in zip(bottoms, heights)]
-        ax.set_title(f"{method_key.replace('_', ' ').title()} Layered Error Signals")
-        ax.set_ylabel("mean diagnostic signal (ms)")
-        ax.set_xticks(x_vals)
-        ax.set_xticklabels(labels, rotation=35, ha="right")
-        ax.grid(axis="y", alpha=0.25)
-        if row_idx == 0:
-            ax.legend(loc="upper left", ncols=4, frameon=True)
-    fig.tight_layout()
-    fig.savefig(output_png, dpi=150)
-    plt.close(fig)
-    return True
-
-
-def plot_error_contribution_pie(summary: dict, output_png: Path) -> bool:
-    aggregates = summary.get("aggregates") or []
-    if not aggregates:
-        return False
-    layers = [
-        ("test_jitter_ttft_abs_ms", "Test jitter", "#7f7f7f"),
-        ("serving_residual_abs_ms", "Serving", "#ff7f0e"),
-        ("scheduling_queue_admission_ms", "Scheduling", "#1f77b4"),
-        ("operator_gap_per_request_abs_ms", "Operator", "#2ca02c"),
-    ]
-    values = []
-    labels = []
-    colors = []
-    for key, label, color in layers:
-        value = _mean_or_none([row.get(key) for row in aggregates])
-        if value is not None and value > 0:
-            values.append(float(value))
-            labels.append(label)
-            colors.append(color)
-    if not values:
-        return False
-    fig, ax = plt.subplots(figsize=(8, 6))
-    ax.pie(
-        values,
-        labels=labels,
-        colors=colors,
-        autopct=lambda pct: f"{pct:.1f}%" if pct >= 2 else "",
-        startangle=90,
-        counterclock=False,
-        wedgeprops={"linewidth": 1, "edgecolor": "white"},
-    )
-    ax.set_title("Layered Difference Contribution")
-    ax.axis("equal")
-    fig.tight_layout()
-    fig.savefig(output_png, dpi=150)
-    plt.close(fig)
-    return True
-
-
-def generate_error_attribution_markdown(summary: dict, image_name: str, method_keys, scenario_keys) -> str:
-    aggregates = summary.get("aggregates") or []
-    if not aggregates:
-        return ""
-    md = "## Layered Error Attribution\n\n"
-    md += (
-        "The stack chart above aggregates per-point `error_attribution.json` diagnostics. "
-        "These are layer signals in milliseconds, not an additive latency equation.\n\n"
-    )
-    if image_name:
-        md += f"![Layered Error Attribution]({image_name})\n\n"
-    md += (
-        "| Method | Scenario | Prediction | Points | Test jitter TTFT ms | Serving residual ms | "
-        "Ready/Sent coverage | Scheduling queue ms | Operator gap/request ms | Actual-vs-pred MAPE |\n"
-    )
-    md += "| :--- | :--- | :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: |\n"
-    for method_key in method_keys:
-        for scenario_key in scenario_keys:
-            for prediction in ("hisim", "hisim_aic"):
-                row = next(
-                    (
-                        item
-                        for item in aggregates
-                        if item.get("method") == method_key
-                        and item.get("scenario") == scenario_key
-                        and item.get("prediction") == prediction
-                    ),
-                    None,
-                )
-                if not row:
-                    continue
-                pred_label = "AIC-HiSim" if prediction == "hisim_aic" else "HiSim"
-                coverage = (
-                    f"{_fmt_percent(row.get('serving_first_ready_coverage'))}/"
-                    f"{_fmt_percent(row.get('serving_first_sent_coverage'))}"
-                )
-                actual_mape = row.get("actual_vs_prediction_mean_mape_percent")
-                actual_mape_str = "`N/A`" if actual_mape is None else f"`{actual_mape:.2f}%`"
-                md += (
-                    f"| `{method_key}` | {SCENARIOS[scenario_key]['name']} | `{pred_label}` | "
-                    f"{row.get('point_count', 0)} | "
-                    f"{_fmt_ms(row.get('test_jitter_ttft_abs_ms'))} | "
-                    f"{_fmt_ms(row.get('serving_residual_abs_ms'))} | "
-                    f"{coverage} | "
-                    f"{_fmt_ms(row.get('scheduling_queue_admission_ms'))} | "
-                    f"{_fmt_ms(row.get('operator_gap_per_request_abs_ms'))} | "
-                    f"{actual_mape_str} |\n"
-                )
-    md += "\n"
-    if any((row.get("serving_first_ready_coverage") or 0.0) == 0.0 for row in aggregates):
-        md += (
-            "Note: rows with `0%/0%` ready/sent coverage were collected before "
-            "`server_first_token_ready/sent`; their serving value is a residual diagnostic.\n\n"
-        )
     return md
 
 
@@ -2523,16 +4662,12 @@ def generate_operator_breakdown_markdown(method_key: str, target_scenarios, swee
     return md
 
 
-def write_acc_report(
-    results,
-    aic_results,
+def load_acc_report_series(
     target_methods,
     target_scenarios,
     sweep_points,
-    *,
-    acc_results=None,
-) -> Path:
-    acc_results = acc_results or empty_results()
+) -> tuple[dict, dict]:
+    """Load the exact non-AIC and AIC series used by the ACC report."""
     hisim_server_results = load_existing_server_mape_results(
         target_methods,
         target_scenarios,
@@ -2559,6 +4694,39 @@ def write_acc_report(
         sweep_points,
         mape_use_raw=True,
         aic=True,
+    )
+    return hisim_plot_results, aic_server_results
+
+
+def acc_reference_result(
+    acc_results: dict,
+    aic_server_results: dict,
+    method_key: str,
+    scenario_key: str,
+    point: int,
+) -> dict | None:
+    """Return the same primary AIC accuracy payload selected by the ACC report."""
+    if acc_bench_applies_to_method(method_key):
+        run = acc_results.get(method_key, {}).get(scenario_key, {}).get(str(point))
+        if run:
+            return run
+    return aic_server_results.get(method_key, {}).get(scenario_key, {}).get(str(point))
+
+
+def write_acc_report(
+    results,
+    aic_results,
+    target_methods,
+    target_scenarios,
+    sweep_points,
+    *,
+    acc_results=None,
+) -> Path:
+    acc_results = acc_results or empty_results()
+    hisim_plot_results, aic_server_results = load_acc_report_series(
+        target_methods,
+        target_scenarios,
+        sweep_points,
     )
     md_content = "# ACC Accuracy Report\n\n"
     md_content += (
@@ -2625,67 +4793,105 @@ def write_diagnostic_report(
 ) -> Path:
     md_content = "# Alignment Diagnostic Report\n\n"
     md_content += (
-        "This report is for alignment debugging only. It separates the layered "
-        "diagnostic views from the ACC accuracy report.\n\n"
+        "This report explains the ACC result; it does not define a second accuracy "
+        "contract. Every top-level MAPE below is loaded from the same artifact used "
+        "by `sweep_acc_report.md`. Trace replay, client-envelope projection, and "
+        "fixed-schedule request metrics are secondary evidence only and are excluded "
+        "from top-level accuracy.\n\n"
     )
-    ensure_raw_server_aic_compare_results(target_methods, target_scenarios, sweep_points)
-    serving_hisim_results = load_existing_named_mape_results(
+    recovered_actual_points = []
+    for method_key in target_methods:
+        for scenario_key in target_scenarios:
+            for pt in sweep_points:
+                run_root = COMPARE_ROOT / f"sweep_{scenario_key}_{method_key}_point_{pt}"
+                if (run_root / "actual" / "recovery_manifest.json").exists():
+                    recovered_actual_points.append(run_root.name)
+    if recovered_actual_points:
+        md_content += "## Artifact Freshness and Recovery\n\n"
+        md_content += (
+            "The current replay, compare, ACC simulation, and operator-breakdown "
+            "artifacts were regenerated without a physical actual/raw recollection. "
+            "For the points below, collection startup failures had removed a subset "
+            "of actual JSONL files; they were reconstructed from the same point's "
+            "preserved semantic compare rows, batch compare rows, exact stdout "
+            "summary, client-envelope trace, and torch-profile manifest. No data from "
+            "a different workload or measurement run was substituted.\n\n"
+        )
+        for name in recovered_actual_points:
+            md_content += f"- `{name}`\n"
+        md_content += "\n"
+    acc_results = load_existing_acc_bench_results(
         target_methods,
         target_scenarios,
         sweep_points,
-        "actual_hisim_client_mape.json",
-        compare_dir="compare_semantic_two_axis",
     )
-    serving_aic_results = load_existing_named_mape_results(
+    hisim_acc_results, aic_server_results = load_acc_report_series(
         target_methods,
         target_scenarios,
         sweep_points,
-        "actual_hisim_aic_client_mape.json",
-        compare_dir="compare_aic",
     )
-    serving_raw_server_aic_results = load_existing_named_mape_results(
-        target_methods,
-        target_scenarios,
-        sweep_points,
-        "raw_server_hisim_aic_mape.json",
-        compare_dir=ACC_BENCH_COMPARE_DIR,
-    )
-    scheduling_hisim_results = load_existing_named_mape_results(
-        target_methods,
-        target_scenarios,
-        sweep_points,
-        "actual_hisim_stdout_mape.json",
-        compare_dir="compare_semantic_two_axis",
-    )
+
+    fixed_schedule_summary = None
+    old_fixed_path = report_output_path("sweep_actual_schedule_aic_diagnostics.json")
+    new_fixed_path = report_output_path("sweep_fixed_schedule_batch_diagnostics.json")
+    if old_fixed_path.exists():
+        old_fixed_path.unlink()
+    if "rps" in target_methods:
+        fixed_schedule_summary = build_fixed_schedule_batch_diagnostics(
+            target_methods,
+            target_scenarios,
+            sweep_points,
+        )
+        new_fixed_path.write_text(
+            json.dumps(fixed_schedule_summary, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    elif new_fixed_path.exists():
+        new_fixed_path.unlink()
 
     attribution_summary = build_sweep_error_attribution_summary(
         target_methods,
         target_scenarios,
         sweep_points,
+        acc_results=acc_results,
+        aic_server_results=aic_server_results,
     )
     summary_path = report_output_path("sweep_error_attribution_summary.json")
     summary_path.write_text(
         json.dumps(attribution_summary, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
-    stale_outputs = [report_output_path("sweep_diagnostic_contribution_pie.png")]
-    if "single_batch" in target_methods:
-        stale_outputs.append(report_output_path("single_batch_client_projection_diagnostic_sweep.png"))
+    stale_outputs = [
+        report_output_path("sweep_diagnostic_contribution_pie.png"),
+        report_output_path("sweep_diagnostic_layer_stack.png"),
+        report_output_path("single_batch_client_projection_diagnostic_sweep.png"),
+        report_output_path("rps_client_projection_diagnostic_sweep.png"),
+        report_output_path("single_batch_actual_hisim_sweep.png"),
+        report_output_path("rps_actual_hisim_sweep.png"),
+    ]
     for path in stale_outputs:
         if path.exists():
             try:
                 path.unlink()
             except OSError:
                 pass
-    stack_png_name = "sweep_diagnostic_layer_stack.png"
-    if plot_sweep_error_attribution(
-        attribution_summary,
-        report_output_path(stack_png_name),
-        target_methods,
-        target_scenarios,
-    ):
-        md_content += "## Per-Point Layer Stack\n\n"
-        md_content += f"![Layer Stack]({stack_png_name})\n\n"
+
+    md_content += "## ACC Accuracy Reference\n\n"
+    md_content += (
+        "These tables are generated with the same selection logic as the ACC report: "
+        "RPS uses real `bench_serving` versus free-schedule HiSim+AIC simulation; "
+        "single batch uses `/generate` raw versus HiSim+AIC server replay.\n\n"
+    )
+    for method_key in target_methods:
+        md_content += generate_acc_mape_markdown_table(
+            acc_results,
+            hisim_acc_results,
+            aic_server_results,
+            method_key,
+            sweep_points,
+            target_scenarios=target_scenarios,
+        )
+
     md_content += generate_per_point_layer_markdown(
         attribution_summary,
         target_methods,
@@ -2696,7 +4902,11 @@ def write_diagnostic_report(
     for method_key in target_methods:
         md_content += f"## {method_key.replace('_', ' ').title()} Diagnostics\n\n"
 
-        md_content += "### Test Jitter Layer\n\n"
+        md_content += "### Layer 1: Measurement Repeatability\n\n"
+        md_content += (
+            "Raw-vs-actual differences estimate the physical repeatability/noise floor "
+            "of the real benchmark. They do not replace the ACC baseline.\n\n"
+        )
         jitter_table = generate_raw_actual_diagnostic_table(
             method_key,
             target_scenarios,
@@ -2704,90 +4914,56 @@ def write_diagnostic_report(
         )
         md_content += jitter_table if jitter_table else "`N/A`: raw-vs-actual diagnostics are not available.\n\n"
 
-        if method_key != "single_batch":
-            md_content += "### Serving Layer\n\n"
-            md_content += "Actual-envelope client projection keeps measured client/server boundary overhead visible.\n\n"
-            if results_have_method_data(serving_hisim_results, method_key, target_scenarios, sweep_points):
-                diag_png_name = f"{method_key}_client_projection_diagnostic_sweep.png"
-                plot_curves(
-                    serving_hisim_results,
-                    method_key,
-                    sweep_points,
-                    report_output_path(diag_png_name),
-                    target_scenarios=target_scenarios,
-                    mape_use_raw=False,
-                    aic_results=serving_aic_results,
-                )
-                md_content += f"![{method_key.title()} Client Projection Diagnostic Curve Graph]({diag_png_name})\n\n"
-                md_content += generate_mape_markdown_table(
-                    serving_hisim_results,
-                    method_key,
-                    sweep_points,
-                    target_scenarios=target_scenarios,
-                    mape_use_raw=False,
-                    pair_label="Actual vs HiSim Actual-Envelope Client Projection",
-                )
-                md_content += "\n"
-            else:
-                md_content += "`N/A`: client projection artifacts are not available.\n\n"
-            if results_have_method_data(serving_aic_results, method_key, target_scenarios, sweep_points):
-                md_content += generate_mape_markdown_table(
-                    serving_aic_results,
-                    method_key,
-                    sweep_points,
-                    target_scenarios=target_scenarios,
-                    mape_use_raw=False,
-                    pair_label="Actual vs AIC-HiSim Actual-Envelope Client Projection",
-                )
-                md_content += "\n"
-            if results_have_method_data(serving_raw_server_aic_results, method_key, target_scenarios, sweep_points):
-                md_content += "#### Raw Client Meta-Info vs AIC-HiSim Metrics\n\n"
-                md_content += (
-                    "This view re-aggregates raw SGLang client streaming timestamps "
-                    "from `raw_sglang/client_metrics.jsonl` per-request `meta_info` "
-                    "and compares them with `acc_bench/hisim_aic` simulation metrics. "
-                    "It is not an independent raw server-side observation; current "
-                    "raw RPS collection is `client_only`. Use it as a consistency "
-                    "check for the ACC raw aggregate, not as proof that the "
-                    "client/server boundary is negligible. ITL is TPOT-derived when "
-                    "per-token timestamps are unavailable.\n\n"
-                )
-                md_content += generate_mape_markdown_table(
-                    serving_raw_server_aic_results,
-                    method_key,
-                    sweep_points,
-                    target_scenarios=target_scenarios,
-                    mape_use_raw=False,
-                    pair_label="Raw Client Meta-Info vs AIC-HiSim Metrics",
-                    heading_level=4,
-                )
-                md_content += "\n"
-
-        md_content += "### Scheduling Layer\n\n"
-        if results_have_method_data(scheduling_hisim_results, method_key, target_scenarios, sweep_points):
-            actual_png_name = f"{method_key}_actual_hisim_sweep.png"
-            plot_curves(
-                scheduling_hisim_results,
-                method_key,
-                sweep_points,
-                report_output_path(actual_png_name),
-                target_scenarios=target_scenarios,
-                mape_use_raw=False,
-            )
-            md_content += f"![{method_key.title()} Actual vs HiSim Curve Graph]({actual_png_name})\n\n"
+        md_content += "### Layer 2: ACC Scheduler and Client Baseline\n\n"
+        md_content += (
+            "This is the non-AIC line from the ACC report. For RPS it runs the same "
+            "free-schedule simulation with actual batch durations, isolating scheduler "
+            "and client accounting before AIC timing is introduced.\n\n"
+        )
+        if results_have_method_data(
+            hisim_acc_results,
+            method_key,
+            target_scenarios,
+            sweep_points,
+        ):
             md_content += generate_mape_markdown_table(
-                scheduling_hisim_results,
+                hisim_acc_results,
                 method_key,
                 sweep_points,
                 target_scenarios=target_scenarios,
-                mape_use_raw=False,
-                pair_label="Actual vs HiSim",
+                mape_use_raw=True,
+                pair_label=(
+                    "ACC Raw vs HiSim with Actual Batch Durations"
+                    if method_key == "rps"
+                    else "/generate Raw vs Non-AIC HiSim Server Replay"
+                ),
             )
             md_content += "\n"
         else:
-            md_content += "`N/A`: Actual-vs-HiSim scheduling diagnostics are not available.\n\n"
+            md_content += "`N/A`: non-AIC ACC baseline is not available.\n\n"
 
-        md_content += "### Operator Layer\n\n"
+        md_content += "### Layer 3: AIC Timing Impact on ACC\n\n"
+        md_content += generate_acc_timing_impact_markdown(
+            acc_results,
+            hisim_acc_results,
+            aic_server_results,
+            method_key,
+            target_scenarios,
+            sweep_points,
+        )
+
+        md_content += "### Layer 4: Trace and Semantic Validation\n\n"
+        md_content += generate_trace_semantic_health_markdown(
+            method_key,
+            target_scenarios,
+            sweep_points,
+        )
+        if method_key == "rps" and fixed_schedule_summary:
+            md_content += generate_fixed_schedule_batch_markdown(
+                fixed_schedule_summary
+            )
+
+        md_content += "### Layer 5: Operator Timing Attribution\n\n"
         md_content += generate_operator_breakdown_markdown(
             method_key,
             target_scenarios,
@@ -2844,7 +5020,13 @@ def main():
     parser = argparse.ArgumentParser(description="Run sweeps for SGLang/HiSim timing comparison.")
     parser.add_argument("--pilot", action="store_true", help="Run a quick pilot sweep of BATCH_SIZE=[1, 2] on Scenario C only.")
     parser.add_argument("--full", action="store_true", help="Run the full sweep suite.")
-    parser.add_argument("--scenario", type=str, default=None, choices=["a", "b", "c", "d"], help="Scenario to run (a, b, c, or d).")
+    parser.add_argument(
+        "--scenario",
+        type=str,
+        default=None,
+        choices=sorted(SCENARIOS),
+        help="Scenario to run.",
+    )
     parser.add_argument("--method", type=str, default=None, choices=["single_batch", "rps"], help="Method to run (single_batch or rps).")
     parser.add_argument("--point", type=int, default=None, help="Sweep point value (e.g. Batch Size or RPS).")
     parser.add_argument(
@@ -2863,6 +5045,11 @@ def main():
     parser.add_argument("--op-breakdown-only", action="store_true", help="Only rebuild compare_aic/op_breakdown_visual from existing actual/compare/AIC replay artifacts.")
     parser.add_argument("--MAPE_use_raw", action="store_true", default=True, help="Use raw-vs-HiSim MAPE and enable raw collection/reuse. Set SKIP_RAW_SGLANG_COLLECT=0 to force raw recollection.")
     args = parser.parse_args()
+    try:
+        validate_model_parallel_config(os.environ)
+        validate_parallel_sweep_config(os.environ)
+    except (TypeError, ValueError) as exc:
+        parser.error(str(exc))
     if args.acc_bench_only and args.debug_only:
         print("--acc-bench-only and --debug-only are mutually exclusive.")
         sys.exit(1)
@@ -2887,7 +5074,7 @@ def main():
         
     if has_single_point:
         sweep_points = [args.point] if args.point is not None else [1, 2, 4, 8, 16, 24, 32]
-        target_scenarios = [args.scenario] if args.scenario else ["a", "b", "c", "d"]
+        target_scenarios = [args.scenario] if args.scenario else list(SCENARIOS)
         target_methods = [args.method] if args.method else ["single_batch", "rps"]
         print(
             f"[sweeps] Running custom sweep: Scenarios={target_scenarios}, "
@@ -2900,7 +5087,7 @@ def main():
         print(f"[sweeps] Running PILOT sweep, Chain={args.chain}...")
     else:
         sweep_points = [1, 2, 4, 8, 16, 24, 32]
-        target_scenarios = ["a", "b", "c", "d"]
+        target_scenarios = list(SCENARIOS)
         target_methods = ["single_batch", "rps"]
         if args.report_only:
             print("[sweeps] Regenerating FULL sweep report from existing artifacts...")
@@ -2942,6 +5129,18 @@ def main():
             target_methods,
             target_scenarios,
             sweep_points,
+        )
+        db_path.write_text(
+            json.dumps(results, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        aic_db_path.write_text(
+            json.dumps(aic_results, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        acc_db_path.write_text(
+            json.dumps(acc_results, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
         )
         report_path = write_sweep_report(
             results,
@@ -3027,13 +5226,24 @@ def main():
                 raw_lead_refreshed = False
                 if run_acc_chain or run_replay_chain_for_method:
                     scenario = SCENARIOS[scenario_key]
-                    num_prompts, _ = acc_bench_workload(method_key, pt)
+                    point_workload_env, _, _ = build_point_workload_env(
+                        scenario_key, method_key, pt
+                    )
+                    num_prompts, _ = acc_bench_workload(
+                        method_key, pt, scenario_key=scenario_key
+                    )
                     raw_lead_was_ready = raw_lead_available(
                         run_root,
                         method_key,
                         input_len=int(scenario["input_len"]),
                         output_len=int(scenario["output_len"]),
                         num_prompts=num_prompts,
+                        workload_path=(
+                            run_root / "bench_serving_dataset.jsonl"
+                            if is_generated_shared_prefix_scenario(scenario_key)
+                            else None
+                        ),
+                        workload_env=point_workload_env,
                     )
                     raw_lead_ready = ensure_raw_lead_point(scenario_key, method_key, pt)
                     if not raw_lead_ready:
@@ -3085,8 +5295,9 @@ def main():
                         )
 
                 if run_replay_chain_for_method:
-                    temp_env = dict(ENV_DEFAULTS)
-                    temp_env.update(os.environ)
+                    temp_env, _, _ = build_point_workload_env(
+                        scenario_key, method_key, pt
+                    )
 
                     force_recollect = os.environ.get("FORCE_RECOLLECT", "0") == "1"
                     user_requested_recollect = os.environ.get("SKIP_COLLECT") == "0"

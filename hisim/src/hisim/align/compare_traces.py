@@ -2027,13 +2027,19 @@ def trace_summary_from_hisim(hisim_dir: Path) -> dict[str, Any]:
         except (TypeError, ValueError):
             continue
         total_input += int(row.get("input_length") or 0)
-        total_output += int(row.get("output_length") or len(gen_latencies_f))
+        output_length = int(row.get("output_length") or len(gen_latencies_f))
+        total_output += output_length
         e2e.append(sum(gen_latencies_f))
         ttft.append(gen_latencies_f[0])
         if len(gen_latencies_f) > 1:
             inter_token_latencies = gen_latencies_f[1:]
-            itl.extend(inter_token_latencies)
-            tpot.append(sum(inter_token_latencies) / len(inter_token_latencies))
+            # Match SGLang's TPOT definition: first-to-last token window
+            # divided by output_tokens - 1.  A HiSim request can contain an
+            # extra scheduler/response-completion interval, so list length is
+            # not the denominator.
+            tpot_value = sum(inter_token_latencies) / max(output_length - 1, 1)
+            tpot.append(tpot_value)
+            itl.append(tpot_value)
     # Workload wall span: from earliest request creation to latest request finish.
     if created_times and last_event_times:
         duration = max(last_event_times) - min(created_times)
@@ -3865,7 +3871,93 @@ def torch_profile_trace_files(actual_dir: Path) -> list[Path]:
             continue
         seen.add(path)
         out.append(path)
-    return sorted(out)
+    out = sorted(out)
+    rank_files = [path for path in out if profile_rank_from_trace_path(path) is not None]
+    # SGLang can leave both per-rank traces and a merged trace in the same
+    # profile directory.  Loading both would duplicate every logical batch.
+    return rank_files or out
+
+
+def profile_rank_from_trace_path(path: Path) -> dict[str, int] | None:
+    name = path.name
+    tp_match = re.search(r"(?:^|-)TP-(\d+)(?:-|\.)", name)
+    if tp_match is None:
+        return None
+    rank = {field: 0 for field in RANK_FIELDS}
+    rank["tp"] = int(tp_match.group(1))
+    for field, label in (("dp", "DP"), ("pp", "PP"), ("ep", "EP")):
+        match = re.search(rf"(?:^|-){label}-(\d+)(?:-|\.)", name)
+        if match is not None:
+            rank[field] = int(match.group(1))
+    return rank
+
+
+def collapse_torch_profile_rank_summaries(
+    rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Select one critical-path rank for each logical multi-rank batch.
+
+    Request latency is a wall-clock quantity, not the sum of GPU time across
+    ranks.  For TP/EP profiles choose the rank with the largest GPU busy span
+    (falling back to kernel total/CPU range), while retaining compact per-rank
+    diagnostics on the selected row.
+    """
+    grouped: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    order: list[tuple[Any, ...]] = []
+    for row in rows:
+        key = (
+            row.get("profile_batch_order"),
+            row.get("forward_ct"),
+            row.get("batch_id"),
+            row.get("batch_index"),
+            row.get("mode"),
+            json.dumps(row.get("rid_list") or [], sort_keys=True),
+            json.dumps(row.get("request_info") or [], sort_keys=True),
+        )
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(row)
+
+    selected_rows = []
+    for key in order:
+        candidates = grouped[key]
+
+        def critical_path_score(row: dict[str, Any]) -> tuple[float, float, float]:
+            return (
+                float(row.get("gpu_busy_span_s") or 0.0),
+                float(row.get("gpu_kernel_total_s") or 0.0),
+                float(row.get("cpu_duration_s") or 0.0),
+            )
+
+        selected = dict(max(candidates, key=critical_path_score))
+        selected["profile_rank_count"] = len(candidates)
+        selected["profile_rank_selection"] = (
+            "critical_path_max_gpu_busy_span"
+            if len(candidates) > 1
+            else "single_rank"
+        )
+        selected["profile_rank_summaries"] = [
+            {
+                "rank": candidate.get("profile_rank"),
+                "profile_trace_file": candidate.get("profile_trace_file"),
+                "gpu_busy_span_s": candidate.get("gpu_busy_span_s"),
+                "gpu_kernel_total_s": candidate.get("gpu_kernel_total_s"),
+                "cpu_duration_s": candidate.get("cpu_duration_s"),
+            }
+            for candidate in sorted(
+                candidates,
+                key=lambda item: tuple(
+                    (item.get("profile_rank") or {}).get(field, 0)
+                    for field in RANK_FIELDS
+                ),
+            )
+        ]
+        selected_rows.append(selected)
+
+    for index, row in enumerate(selected_rows):
+        row["index"] = index
+    return selected_rows
 
 
 def parse_hisim_profiler_batch_name(name: str) -> dict[str, Any] | None:
@@ -4101,6 +4193,8 @@ def build_torch_profile_batch_summary(
                 "index": summary_index,
                 "source": "torch_profile_batch_summary",
                 "profile_trace_file": str(trace_file),
+                "profile_rank": profile_rank_from_trace_path(trace_file)
+                or {field: 0 for field in RANK_FIELDS},
                 "profile_batch_order": idx,
                 "forward_ct": meta.get("forward_ct"),
                 "batch_id": meta.get("batch_id"),
@@ -4166,6 +4260,7 @@ def build_torch_profile_batch_summary(
             summaries.append(row)
             summary_index += 1
 
+    summaries = collapse_torch_profile_rank_summaries(summaries)
     if actual_batches:
         project_torch_profile_batches_to_measured(
             summaries,

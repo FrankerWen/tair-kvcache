@@ -4,6 +4,10 @@ import json
 from typing import Optional
 
 
+def parse_int_list(value: str) -> list[int]:
+    return [int(item.strip()) for item in str(value).split(",") if item.strip()]
+
+
 @dataclasses.dataclass
 class AcceleratorConfig:
     name: str = "H20"
@@ -27,6 +31,7 @@ class PredictorConfig:
     device_name: Optional[str] = None
     prefill_scale_factor: float = 1.0
     decode_scale_factor: float = 1.0
+    module_kv_cache_data_type: Optional[str] = None
 
 
 @dataclasses.dataclass
@@ -38,6 +43,10 @@ class SchedulerConfig:
     kv_cache_data_type: str = "FP16"
     backend_name: str = "sglang"
     backend_version: Optional[str] = None
+    attention_backend: Optional[str] = None
+    cuda_graph_enabled: Optional[bool] = None
+    cuda_graph_padding_enabled: Optional[bool] = None
+    cuda_graph_batch_sizes: Optional[list[int]] = None
 
 
 @dataclasses.dataclass
@@ -115,6 +124,12 @@ class SimulationArgs:
             type=float,
             default=None,
         )
+        parser.add_argument(
+            f"--{prefix}module-kv-cache-data-type",
+            dest="sim_module_kv_cache_data_type",
+            type=str,
+            default=None,
+        )
 
         parser.add_argument(
             f"--{prefix}tp-size", dest="sim_tp_size", type=int, default=None
@@ -139,6 +154,31 @@ class SimulationArgs:
             dest="sim_backend_version",
             type=str,
             default=None,
+        )
+        parser.add_argument(
+            f"--{prefix}attention-backend",
+            dest="sim_attention_backend",
+            type=str,
+            default=None,
+        )
+        parser.add_argument(
+            f"--{prefix}cuda-graph-enabled",
+            dest="sim_cuda_graph_enabled",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+        )
+        parser.add_argument(
+            f"--{prefix}cuda-graph-padding-enabled",
+            dest="sim_cuda_graph_padding_enabled",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+        )
+        parser.add_argument(
+            f"--{prefix}cuda-graph-batch-sizes",
+            dest="sim_cuda_graph_batch_sizes",
+            type=parse_int_list,
+            default=None,
+            help="Comma-separated CUDA Graph capture batch sizes.",
         )
 
     @staticmethod
@@ -168,6 +208,9 @@ class SimulationArgs:
                 device_name=predictor.get("device_name"),
                 prefill_scale_factor=predictor.get("prefill_scale_factor", 1.0),
                 decode_scale_factor=predictor.get("decode_scale_factor", 1.0),
+                module_kv_cache_data_type=predictor.get(
+                    "module_kv_cache_data_type"
+                ),
             ),
             scheduler=SchedulerConfig(
                 tp_size=scheduler.get("tp_size", 1),
@@ -176,6 +219,19 @@ class SimulationArgs:
                 kv_cache_data_type=scheduler.get("kv_cache_data_type", "FP16"),
                 backend_name=scheduler.get("backend_name", "sglang"),
                 backend_version=scheduler.get("backend_version"),
+                attention_backend=scheduler.get("attention_backend"),
+                cuda_graph_enabled=scheduler.get("cuda_graph_enabled"),
+                cuda_graph_padding_enabled=scheduler.get(
+                    "cuda_graph_padding_enabled"
+                ),
+                cuda_graph_batch_sizes=(
+                    [
+                        int(value)
+                        for value in scheduler.get("cuda_graph_batch_sizes", [])
+                    ]
+                    if scheduler.get("cuda_graph_batch_sizes") is not None
+                    else None
+                ),
             ),
         )
 
@@ -213,6 +269,7 @@ class SimulationArgs:
             ("sim_device_name", "device_name"),
             ("sim_prefill_scale_factor", "prefill_scale_factor"),
             ("sim_decode_scale_factor", "decode_scale_factor"),
+            ("sim_module_kv_cache_data_type", "module_kv_cache_data_type"),
         ]:
             v = getattr(ns, arg, None)
             if v is not None:
@@ -226,6 +283,10 @@ class SimulationArgs:
             ("sim_kv_cache_data_type", "kv_cache_data_type"),
             ("sim_backend_name", "backend_name"),
             ("sim_backend_version", "backend_version"),
+            ("sim_attention_backend", "attention_backend"),
+            ("sim_cuda_graph_enabled", "cuda_graph_enabled"),
+            ("sim_cuda_graph_padding_enabled", "cuda_graph_padding_enabled"),
+            ("sim_cuda_graph_batch_sizes", "cuda_graph_batch_sizes"),
         ]:
             v = getattr(ns, arg, None)
             if v is not None:
