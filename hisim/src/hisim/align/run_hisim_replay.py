@@ -10,6 +10,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from aic_database_fingerprint import aic_database_sha256
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -1141,6 +1143,12 @@ def main() -> None:
             backend_version=args.backend_version,
             database_mode=args.aic_database_mode,
             database_path=args.aic_database_path,
+            database_sha256=aic_database_sha256(
+                args.aic_database_path,
+                device_name=args.aic_device_name,
+                backend="sglang",
+                backend_version=args.backend_version,
+            ),
             workload_distribution=args.aic_workload_distribution,
             strict_workload_distribution=args.aic_strict_workload_distribution,
             moe_backend=args.aic_moe_backend,

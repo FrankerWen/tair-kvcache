@@ -394,6 +394,8 @@ def base_server_args(args: argparse.Namespace, port: int) -> list[str]:
         cmd.append("--enable-expert-distribution-metrics")
     if args.sglang_disable_shared_experts_fusion:
         cmd.append("--disable-shared-experts-fusion")
+    if args.sglang_enable_flashinfer_allreduce_fusion:
+        cmd.append("--enable-flashinfer-allreduce-fusion")
     if args.ingress_envelope_mode == "auto":
         cmd.append("--enable-metrics")
     return cmd
@@ -1230,6 +1232,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--expert-distribution-recorder-buffer-size", default=env_str("EXPERT_DISTRIBUTION_RECORDER_BUFFER_SIZE", ""))
     parser.add_argument("--enable-expert-distribution-metrics", action=argparse.BooleanOptionalAction, default=env_bool("ENABLE_EXPERT_DISTRIBUTION_METRICS", False))
     parser.add_argument("--sglang-disable-shared-experts-fusion", action=argparse.BooleanOptionalAction, default=env_bool("SGLANG_DISABLE_SHARED_EXPERTS_FUSION", False))
+    parser.add_argument(
+        "--sglang-enable-flashinfer-allreduce-fusion",
+        action=argparse.BooleanOptionalAction,
+        default=env_bool(
+            "SGLANG_ENABLE_FLASHINFER_ALLREDUCE_FUSION",
+            False,
+        ),
+    )
     parser.add_argument("--aic-sim-accelerator-name", default=env_str("AIC_SIM_ACCELERATOR_NAME", "NVIDIA H100 PCIe"))
     parser.add_argument("--aic-device-name", default=env_str("AIC_DEVICE_NAME", "h100_pcie"))
     parser.add_argument("--aic-database-mode", default=env_str("AIC_DATABASE_MODE", "HYBRID"))

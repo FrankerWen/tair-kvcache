@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import bisect
 import binascii
 import gzip
 import json
@@ -22,6 +23,7 @@ from typing import Any
 FAMILY_ORDER = [
     "GEMM/linear",
     "MoE",
+    "Rank arrival wait (non-MoE)",
     "MLA/attention",
     "FP8 quant",
     "FP8 quant (unmodeled)",
@@ -41,6 +43,7 @@ FP8_AIC_MODELED_FAMILIES = {"GEMM/linear", "MLA/attention", "MoE"}
 FAMILY_COLORS = {
     "GEMM/linear": "#4c78a8",
     "MoE": "#f58518",
+    "Rank arrival wait (non-MoE)": "#9467bd",
     "MLA/attention": "#54a24b",
     "FP8 quant": "#e45756",
     "FP8 quant (unmodeled)": "#d62728",
@@ -67,6 +70,111 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
             if isinstance(obj, dict):
                 rows.append(obj)
     return rows
+
+
+def manifest_trace_files(actual_dir: Path) -> set[Path]:
+    manifest_path = actual_dir / "torch_profile_manifest.json"
+    if not manifest_path.is_file():
+        return set()
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+    trace_files: set[Path] = set()
+    for value in manifest.get("trace_files") or []:
+        path = Path(str(value)).expanduser()
+        if not path.is_absolute():
+            path = actual_dir / path
+        trace_files.add(path.resolve())
+    return trace_files
+
+
+def profile_summary_trace_files(rows: list[dict[str, Any]]) -> set[Path]:
+    trace_files: set[Path] = set()
+    for row in rows:
+        values = [row.get("profile_trace_file")]
+        values.extend(
+            item.get("profile_trace_file")
+            for item in row.get("profile_rank_summaries") or []
+            if isinstance(item, dict)
+        )
+        for value in values:
+            if value:
+                trace_files.add(Path(str(value)).expanduser().resolve())
+    return trace_files
+
+
+def profile_summary_staleness(
+    actual_dir: Path,
+    rows: list[dict[str, Any]],
+) -> tuple[bool, str]:
+    manifest_files = manifest_trace_files(actual_dir)
+    referenced_files = profile_summary_trace_files(rows)
+    missing_references = sorted(
+        str(path) for path in referenced_files if not path.is_file()
+    )
+    if not rows:
+        return True, "missing_profile_summary_rows"
+    if missing_references:
+        return True, "profile_summary_references_missing_trace"
+    if manifest_files and referenced_files != manifest_files:
+        return True, "profile_summary_manifest_trace_mismatch"
+    if manifest_files and any(not path.is_file() for path in manifest_files):
+        return True, "profile_manifest_references_missing_trace"
+    return False, "current"
+
+
+def load_current_profile_rows(
+    actual_dir: Path,
+    compare_dir: Path,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    summary_path = compare_dir / "torch_profile_batch_summary.jsonl"
+    rows = read_jsonl(summary_path)
+    stale, reason = profile_summary_staleness(actual_dir, rows)
+    if not stale:
+        return rows, {
+            "rebuilt": False,
+            "reason": reason,
+            "batch_count": len(rows),
+            "trace_files": sorted(str(path) for path in profile_summary_trace_files(rows)),
+        }
+
+    try:
+        from . import compare_traces
+    except ImportError:
+        import compare_traces  # type: ignore[no-redef]
+
+    actual_events = compare_traces.event_log.load_jsonl(actual_dir / "events.jsonl")
+    actual_batches = compare_traces.normalize_actual_batches(actual_dir)
+    actual_base_s = compare_traces.actual_trace_base_s(
+        actual_batches,
+        actual_events,
+    )
+    rows = compare_traces.build_torch_profile_batch_summary(
+        actual_dir,
+        actual_events,
+        actual_base_s,
+        actual_batches,
+    )
+    if not rows:
+        raise RuntimeError(
+            "torch profile summary is stale and could not be rebuilt from the "
+            f"current manifest: {reason}"
+        )
+    compare_dir.mkdir(parents=True, exist_ok=True)
+    compare_traces.write_torch_profile_batch_summary_outputs(compare_dir, rows)
+    stale_after, reason_after = profile_summary_staleness(actual_dir, rows)
+    if stale_after:
+        raise RuntimeError(
+            "rebuilt torch profile summary does not match the current manifest: "
+            f"{reason_after}"
+        )
+    return rows, {
+        "rebuilt": True,
+        "reason": reason,
+        "batch_count": len(rows),
+        "trace_files": sorted(str(path) for path in profile_summary_trace_files(rows)),
+    }
 
 
 def load_json_trace(path: Path) -> dict[str, Any]:
@@ -266,7 +374,8 @@ def trace_profile_data(trace_file: Path) -> dict[str, Any]:
     for event in trace_events:
         if not isinstance(event, dict):
             continue
-        if event.get("ph") == "X":
+        category = str(event.get("cat", "")).lower()
+        if event.get("ph") == "X" and "gpu" not in category:
             batch_info = parse_hisim_batch_annotation(
                 str(event.get("name", ""))
             )
@@ -285,7 +394,6 @@ def trace_profile_data(trace_file: Path) -> dict[str, Any]:
         args = event.get("args")
         if not isinstance(args, dict):
             continue
-        category = str(event.get("cat", "")).lower()
         if category == "cpu_op":
             external_id = args.get("External id")
             if external_id is not None:
@@ -322,9 +430,24 @@ def trace_profile_data(trace_file: Path) -> dict[str, Any]:
                 "mid_us": ts_us + dur_us / 2.0,
             }
         )
+    batch_ranges.sort(key=lambda item: item["ts_us"])
+    batch_starts = [safe_float(item.get("ts_us")) for item in batch_ranges]
+    for batch_range in batch_ranges:
+        batch_range["_correlated_kernels"] = []
+    for event in events:
+        launch_ts_us = event.get("launch_ts_us")
+        if launch_ts_us is None:
+            continue
+        launch_ts_us = safe_float(launch_ts_us, default=-1.0)
+        batch_index = bisect.bisect_right(batch_starts, launch_ts_us) - 1
+        if batch_index < 0:
+            continue
+        batch_range = batch_ranges[batch_index]
+        if launch_ts_us < safe_float(batch_range.get("end_us"), default=-1.0):
+            batch_range["_correlated_kernels"].append(event)
     return {
         "kernels": events,
-        "batch_ranges": sorted(batch_ranges, key=lambda item: item["ts_us"]),
+        "batch_ranges": batch_ranges,
     }
 
 
@@ -482,9 +605,130 @@ def matching_trace_batch(
     return mode_ranges[0] if len(mode_ranges) == 1 else None
 
 
+def indexed_profile_batch_kernel_events(
+    trace_data: dict[str, Any],
+    row: dict[str, Any],
+) -> list[dict[str, Any]] | None:
+    batch_range = matching_trace_batch(trace_data.get("batch_ranges") or [], row)
+    if batch_range is None:
+        return None
+    events = batch_range.get("_correlated_kernels")
+    if not isinstance(events, list) or not events:
+        return None
+    return list(events)
+
+
 def is_flashinfer_fused_collective(event: dict[str, Any]) -> bool:
     lower = str(event.get("name", "")).lower()
     return "allreduce_fusion_kernel" in lower and "lamport" in lower
+
+
+def is_collective_event(event: dict[str, Any]) -> bool:
+    return (
+        sglang_kernel_family(
+            str(event.get("name", "")),
+            str(event.get("launch_cpu_name", "")),
+        )
+        == "Communication/reduce"
+    )
+
+
+def collective_kind(event: dict[str, Any]) -> str:
+    lower = str(event.get("name", "")).lower()
+    if is_flashinfer_fused_collective(event):
+        return "flashinfer_fused_allreduce"
+    if "allreduce" in lower or "all_reduce" in lower:
+        return "nccl_allreduce" if "nccl" in lower else "custom_allreduce"
+    if "allgather" in lower or "all_gather" in lower:
+        return "nccl_allgather" if "nccl" in lower else "custom_allgather"
+    if "reduce_scatter" in lower:
+        return "reduce_scatter"
+    if "cross_device_reduce" in lower:
+        return "cross_device_reduce"
+    return "collective_other"
+
+
+def build_kernel_interval_index(
+    events: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Index non-collective kernel occupancy for repeated wall-time queries."""
+
+    intervals: list[tuple[float, float]] = []
+    for event in events:
+        event_start = safe_float(event.get("ts_us"), default=-1.0)
+        event_end = event_start + safe_float(event.get("dur_us"))
+        if event_end > event_start:
+            intervals.append((event_start, event_end))
+
+    def coverage_index(
+        source: list[tuple[float, float]],
+    ) -> dict[str, Any]:
+        if not source:
+            return {
+                "origin_us": 0.0,
+                "starts_us": [],
+                "ends_us": [],
+                "start_prefix_us": [0.0],
+                "end_prefix_us": [0.0],
+            }
+        origin_us = min(start for start, _ in source)
+        starts_us = sorted(start - origin_us for start, _ in source)
+        ends_us = sorted(end - origin_us for _, end in source)
+        start_prefix_us = [0.0]
+        end_prefix_us = [0.0]
+        for value in starts_us:
+            start_prefix_us.append(start_prefix_us[-1] + value)
+        for value in ends_us:
+            end_prefix_us.append(end_prefix_us[-1] + value)
+        return {
+            "origin_us": origin_us,
+            "starts_us": starts_us,
+            "ends_us": ends_us,
+            "start_prefix_us": start_prefix_us,
+            "end_prefix_us": end_prefix_us,
+        }
+
+    merged: list[tuple[float, float]] = []
+    for start_us, end_us in sorted(intervals):
+        if not merged or start_us > merged[-1][1]:
+            merged.append((start_us, end_us))
+        else:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end_us))
+    return {
+        "kernel_sum": coverage_index(intervals),
+        "gpu_busy": coverage_index(merged),
+    }
+
+
+def interval_coverage_integral(index: dict[str, Any], ts_us: float) -> float:
+    starts_us = index["starts_us"]
+    ends_us = index["ends_us"]
+    if not starts_us:
+        return 0.0
+    offset_us = ts_us - safe_float(index["origin_us"])
+    start_count = bisect.bisect_left(starts_us, offset_us)
+    end_count = bisect.bisect_left(ends_us, offset_us)
+    return (
+        offset_us * (start_count - end_count)
+        - index["start_prefix_us"][start_count]
+        + index["end_prefix_us"][end_count]
+    )
+
+
+def indexed_interval_kernel_metrics(
+    index: dict[str, dict[str, Any]],
+    start_us: float,
+    end_us: float,
+) -> tuple[float, float]:
+    if end_us <= start_us:
+        return 0.0, 0.0
+    kernel_sum_us = interval_coverage_integral(
+        index["kernel_sum"], end_us
+    ) - interval_coverage_integral(index["kernel_sum"], start_us)
+    gpu_busy_us = interval_coverage_integral(
+        index["gpu_busy"], end_us
+    ) - interval_coverage_integral(index["gpu_busy"], start_us)
+    return max(kernel_sum_us, 0.0) / 1000.0, max(gpu_busy_us, 0.0) / 1000.0
 
 
 def interval_kernel_metrics(
@@ -494,45 +738,27 @@ def interval_kernel_metrics(
 ) -> tuple[float, float]:
     """Return summed and union GPU-kernel occupancy inside one wall interval."""
 
-    clipped: list[tuple[float, float]] = []
-    kernel_sum_us = 0.0
-    for event in events:
-        if is_flashinfer_fused_collective(event):
-            continue
-        event_start = safe_float(event.get("ts_us"), default=-1.0)
-        event_end = event_start + safe_float(event.get("dur_us"))
-        overlap_start = max(start_us, event_start)
-        overlap_end = min(end_us, event_end)
-        if overlap_end <= overlap_start:
-            continue
-        kernel_sum_us += overlap_end - overlap_start
-        clipped.append((overlap_start, overlap_end))
-
-    if not clipped:
-        return 0.0, 0.0
-    clipped.sort()
-    busy_us = 0.0
-    current_start, current_end = clipped[0]
-    for next_start, next_end in clipped[1:]:
-        if next_start <= current_end:
-            current_end = max(current_end, next_end)
-        else:
-            busy_us += current_end - current_start
-            current_start, current_end = next_start, next_end
-    busy_us += current_end - current_start
-    return kernel_sum_us / 1000.0, busy_us / 1000.0
+    non_collective_events = [
+        event for event in events if not is_collective_event(event)
+    ]
+    return indexed_interval_kernel_metrics(
+        build_kernel_interval_index(non_collective_events),
+        start_us,
+        end_us,
+    )
 
 
 def aggregate_rank_collective_skew(
     profile_rows: list[dict[str, Any]],
     trace_data_cache: dict[Path, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Reconstruct repeated per-rank FlashInfer collective arrival skew.
+    """Reconstruct per-collective rank arrival and causal critical-path time.
 
-    The logical batches in ``torch_profile_batch_summary.jsonl`` retain compact
-    per-rank trace references.  This diagnostic reopens those traces, aligns the
-    same ``hisim_batch_forward`` range by ``forward_ct``, and compares collective
-    starts and ends in their shared profiler timestamp domain.
+    A collective kernel on an early rank contains rendezvous wait.  Pairing the
+    same NCCL/custom/FlashInfer collective across ranks lets us retain the raw
+    rank-local kernel duration while estimating communication after the last
+    rank arrives.  Wait embedded in the selected rank is attributed to the
+    preceding MoE interval when that interval contains MoE work.
     """
 
     if trace_data_cache is None:
@@ -542,14 +768,27 @@ def aggregate_rank_collective_skew(
     intervals: list[dict[str, Any]] = []
     rank_summaries: list[dict[str, Any]] = []
     late_rank_counts: Counter[str] = Counter()
+    stage_weights = {stage: 0 for stage in STAGE_ORDER}
+    stage_batch_counts = {stage: 0 for stage in STAGE_ORDER}
+    stage_attribution_raw: dict[str, defaultdict[str, float]] = {
+        stage: defaultdict(float) for stage in STAGE_ORDER
+    }
+    stage_collective_counts = {stage: 0 for stage in STAGE_ORDER}
+    kind_mismatch_count = 0
 
     candidate_rows = [
         row
         for row in profile_rows
-        if mode_to_stage(row.get("mode")) == "prefill_sum"
+        if mode_to_stage(row.get("mode")) in STAGE_ORDER
         and len(row.get("profile_rank_summaries") or []) > 1
     ]
     for batch_ordinal, row in enumerate(candidate_rows):
+        stage = mode_to_stage(row.get("mode"))
+        if stage is None:
+            continue
+        weight = stage_decode_weight(row) if stage == "decode_avg_per_token" else 1
+        stage_weights[stage] += weight
+        stage_batch_counts[stage] += 1
         per_rank: list[dict[str, Any]] = []
         for summary in row.get("profile_rank_summaries") or []:
             trace_file_value = summary.get("profile_trace_file")
@@ -570,14 +809,7 @@ def aggregate_rank_collective_skew(
             cpu_start_us = safe_float(batch_range.get("ts_us"), default=-1.0)
             cpu_end_us = safe_float(batch_range.get("end_us"), default=-1.0)
             kernels = trace_data.get("kernels") or []
-            batch_events = [
-                event
-                for event in kernels
-                if event.get("launch_ts_us") is not None
-                and cpu_start_us
-                <= safe_float(event.get("launch_ts_us"), default=-1.0)
-                < cpu_end_us
-            ]
+            batch_events = list(batch_range.get("_correlated_kernels") or [])
             assignment_source = "cuda_launch_correlation"
             if not batch_events:
                 gpu_span_us = max(
@@ -593,10 +825,20 @@ def aggregate_rank_collective_skew(
                 ]
                 assignment_source = "cpu_start_plus_gpu_span_fallback"
             batch_events.sort(key=lambda event: safe_float(event.get("ts_us")))
-            fused = [
+            families, _ = assign_sglang_batch_families(batch_events, stage)
+            family_by_event_id = {
+                id(event): family for event, family in zip(batch_events, families)
+            }
+            collective_flags = [is_collective_event(event) for event in batch_events]
+            collectives_for_rank = [
                 event
-                for event in batch_events
-                if is_flashinfer_fused_collective(event)
+                for event, is_collective in zip(batch_events, collective_flags)
+                if is_collective
+            ]
+            non_collective_events = [
+                event
+                for event, is_collective in zip(batch_events, collective_flags)
+                if not is_collective
             ]
             rank = summary.get("rank") or {}
             per_rank.append(
@@ -618,25 +860,53 @@ def aggregate_rank_collective_skew(
                     * 1000.0,
                     "assignment_source": assignment_source,
                     "events": batch_events,
-                    "fused": fused,
+                    "non_collective_events": non_collective_events,
+                    "kernel_interval_index": build_kernel_interval_index(
+                        non_collective_events
+                    ),
+                    "family_by_event_id": family_by_event_id,
+                    "collectives": collectives_for_rank,
                 }
             )
 
         if len(per_rank) < 2:
             continue
-        collective_count = min(len(item["fused"]) for item in per_rank)
+        collective_count = min(len(item["collectives"]) for item in per_rank)
         if collective_count <= 0:
             continue
+        selected_rank_key = rank_key(row.get("profile_rank"))
+        selected_rank = next(
+            (item for item in per_rank if item["rank_key"] == selected_rank_key),
+            None,
+        )
+        if selected_rank is None:
+            selected_trace = str(row.get("profile_trace_file") or "")
+            selected_rank = next(
+                (item for item in per_rank if item["trace_file"] == selected_trace),
+                None,
+            )
+        if selected_rank is None:
+            selected_rank = max(
+                per_rank,
+                key=lambda item: (
+                    safe_float(item.get("gpu_busy_span_ms")),
+                    safe_float(item.get("gpu_kernel_total_ms")),
+                ),
+            )
         batch_id = safe_int(row.get("index"), default=batch_ordinal)
         batch_entry = {
             "batch_ordinal": batch_ordinal,
             "batch_index": batch_id,
             "forward_ct": row.get("forward_ct"),
+            "stage": stage,
             "rank_count": len(per_rank),
             "collective_count": collective_count,
             "rank_collective_counts": {
-                item["rank_key"]: len(item["fused"]) for item in per_rank
+                item["rank_key"]: len(item["collectives"]) for item in per_rank
             },
+            "selected_rank_key": selected_rank["rank_key"],
+            "selected_rank_label": selected_rank["rank_label"],
+            "matched_collective_count": 0,
         }
         batches.append(batch_entry)
         for item in per_rank:
@@ -644,16 +914,34 @@ def aggregate_rank_collective_skew(
                 {
                     key: value
                     for key, value in item.items()
-                    if key not in {"events", "fused"}
+                    if key
+                    not in {
+                        "events",
+                        "non_collective_events",
+                        "kernel_interval_index",
+                        "family_by_event_id",
+                        "collectives",
+                    }
                 }
-                | {"batch_ordinal": batch_ordinal, "batch_index": batch_id}
+                | {
+                    "batch_ordinal": batch_ordinal,
+                    "batch_index": batch_id,
+                    "stage": stage,
+                }
             )
 
-        batch_collectives: list[dict[str, Any]] = []
         for collective_index in range(collective_count):
+            kinds = {
+                collective_kind(item["collectives"][collective_index])
+                for item in per_rank
+            }
+            if len(kinds) != 1:
+                kind_mismatch_count += 1
+                continue
+            kind = next(iter(kinds))
             rank_events = []
             for item in per_rank:
-                event = item["fused"][collective_index]
+                event = item["collectives"][collective_index]
                 start_us = safe_float(event.get("ts_us"))
                 duration_us = safe_float(event.get("dur_us"))
                 rank_events.append(
@@ -664,6 +952,7 @@ def aggregate_rank_collective_skew(
                         "start_us": start_us,
                         "duration_ms": duration_us / 1000.0,
                         "end_us": start_us + duration_us,
+                        "rank_item": item,
                     }
                 )
             earliest_start_us = min(item["start_us"] for item in rank_events)
@@ -672,6 +961,75 @@ def aggregate_rank_collective_skew(
             latest_end_us = max(item["end_us"] for item in rank_events)
             late_rank = max(rank_events, key=lambda item: item["start_us"])
             late_rank_counts[late_rank["rank_key"]] += 1
+            selected_event = next(
+                item
+                for item in rank_events
+                if item["rank_key"] == selected_rank["rank_key"]
+            )
+            critical_communication_ms = max(
+                latest_end_us - latest_start_us, 0.0
+            ) / 1000.0
+            selected_collective_ms = safe_float(selected_event["duration_ms"])
+            selected_wait_ms = max(
+                selected_collective_ms - critical_communication_ms,
+                0.0,
+            )
+            late_rank_item = late_rank["rank_item"]
+            if collective_index > 0:
+                previous_event = late_rank_item["collectives"][collective_index - 1]
+                preceding_start_us = safe_float(previous_event.get("ts_us")) + safe_float(
+                    previous_event.get("dur_us")
+                )
+            else:
+                preceding_start_us = min(
+                    (
+                        safe_float(event.get("ts_us"), default=latest_start_us)
+                        for event in late_rank_item["events"]
+                    ),
+                    default=latest_start_us,
+                )
+            preceding_events = [
+                event
+                for event in late_rank_item["non_collective_events"]
+                if preceding_start_us
+                <= safe_float(event.get("mid_us"), default=-1.0)
+                <= latest_start_us
+            ]
+            preceding_contains_moe = any(
+                late_rank_item["family_by_event_id"].get(id(event)) == "MoE"
+                for event in preceding_events
+            )
+            wait_family = (
+                "MoE" if preceding_contains_moe else "Rank arrival wait (non-MoE)"
+            )
+            overlap_service_ms = max(
+                earliest_end_us - latest_start_us, 0.0
+            ) / 1000.0
+            end_spread_ms = (latest_end_us - earliest_end_us) / 1000.0
+
+            attribution = stage_attribution_raw[stage]
+            attribution["selected_collective_kernel_ms"] += (
+                selected_collective_ms * weight
+            )
+            attribution["critical_communication_ms"] += (
+                critical_communication_ms * weight
+            )
+            attribution["communication_delta_ms"] += (
+                critical_communication_ms - selected_collective_ms
+            ) * weight
+            attribution["arrival_wait_reclassified_ms"] += selected_wait_ms * weight
+            attribution["arrival_skew_ms"] += (
+                latest_start_us - earliest_start_us
+            ) / 1000.0 * weight
+            attribution["service_overlap_ms"] += overlap_service_ms * weight
+            attribution["end_spread_ms"] += end_spread_ms * weight
+            if preceding_contains_moe:
+                attribution["moe_attributed_wait_ms"] += selected_wait_ms * weight
+            else:
+                attribution["non_moe_arrival_wait_ms"] += selected_wait_ms * weight
+            stage_collective_counts[stage] += 1
+            batch_entry["matched_collective_count"] += 1
+
             for rank_event in rank_events:
                 rank_event["arrival_delay_ms"] = (
                     rank_event["start_us"] - earliest_start_us
@@ -681,33 +1039,45 @@ def aggregate_rank_collective_skew(
                 ) / 1000.0
                 rank_event.pop("start_us")
                 rank_event.pop("end_us")
+                rank_event.pop("rank_item")
             collective = {
                 "global_index": len(collectives),
                 "batch_ordinal": batch_ordinal,
                 "batch_index": batch_id,
+                "stage": stage,
                 "collective_index": collective_index,
+                "collective_kind": kind,
                 "arrival_skew_ms": (latest_start_us - earliest_start_us)
                 / 1000.0,
-                "end_spread_ms": (latest_end_us - earliest_end_us) / 1000.0,
+                "service_overlap_ms": overlap_service_ms,
+                "end_spread_ms": end_spread_ms,
+                "critical_communication_ms": critical_communication_ms,
+                "selected_rank_key": selected_rank["rank_key"],
+                "selected_rank_label": selected_rank["rank_label"],
+                "selected_collective_kernel_ms": selected_collective_ms,
+                "selected_wait_ms": selected_wait_ms,
+                "arrival_wait_family": wait_family,
+                "preceding_contains_moe": preceding_contains_moe,
                 "late_rank_key": late_rank["rank_key"],
                 "late_rank_label": late_rank["rank_label"],
                 "ranks": rank_events,
             }
             collectives.append(collective)
-            batch_collectives.append(collective)
 
         for collective_index in range(1, collective_count):
             rank_intervals = []
             for item in per_rank:
-                previous = item["fused"][collective_index - 1]
-                current = item["fused"][collective_index]
+                previous = item["collectives"][collective_index - 1]
+                current = item["collectives"][collective_index]
                 previous_end_us = safe_float(previous.get("ts_us")) + safe_float(
                     previous.get("dur_us")
                 )
                 current_start_us = safe_float(current.get("ts_us"))
                 wall_gap_ms = max(current_start_us - previous_end_us, 0.0) / 1000.0
-                kernel_sum_ms, gpu_busy_ms = interval_kernel_metrics(
-                    item["events"], previous_end_us, current_start_us
+                kernel_sum_ms, gpu_busy_ms = indexed_interval_kernel_metrics(
+                    item["kernel_interval_index"],
+                    previous_end_us,
+                    current_start_us,
                 )
                 rank_intervals.append(
                     {
@@ -731,6 +1101,7 @@ def aggregate_rank_collective_skew(
                     "global_index": len(intervals),
                     "batch_ordinal": batch_ordinal,
                     "batch_index": batch_id,
+                    "stage": stage,
                     "from_collective_index": collective_index - 1,
                     "to_collective_index": collective_index,
                     "max_gpu_uncovered_gap_ms": max_gap_rank[
@@ -745,8 +1116,8 @@ def aggregate_rank_collective_skew(
     if not collectives:
         return {
             "available": False,
-            "stage": "prefill_sum",
-            "reason": "no multi-rank prefill FlashInfer fused collectives found",
+            "stage": "prefill_and_decode",
+            "reason": "no matched multi-rank collectives found",
             "batch_count": len(batches),
             "rank_count": 0,
             "summary": {},
@@ -754,6 +1125,7 @@ def aggregate_rank_collective_skew(
             "batches": batches,
             "collectives": [],
             "intervals": intervals,
+            "stages": {},
         }
 
     dominant_rank_key, dominant_count = late_rank_counts.most_common(1)[0]
@@ -765,9 +1137,26 @@ def aggregate_rank_collective_skew(
     uncovered_gaps = [
         safe_float(item["max_gpu_uncovered_gap_ms"]) for item in intervals
     ]
+    stages: dict[str, dict[str, Any]] = {}
+    for stage in STAGE_ORDER:
+        divisor = stage_weights[stage] if stage == "decode_avg_per_token" else 1
+        if divisor <= 0:
+            divisor = 1
+        stage_values = {
+            key: value / divisor
+            for key, value in stage_attribution_raw[stage].items()
+        }
+        stage_values.update(
+            {
+                "batch_count": stage_batch_counts[stage],
+                "decode_weight": stage_weights[stage],
+                "collective_count": stage_collective_counts[stage],
+            }
+        )
+        stages[stage] = dict(sorted(stage_values.items()))
     return {
         "available": True,
-        "stage": "prefill_sum",
+        "stage": "prefill_and_decode",
         "batch_count": len(batches),
         "rank_count": max((item["rank_count"] for item in batches), default=0),
         "summary": {
@@ -787,7 +1176,9 @@ def aggregate_rank_collective_skew(
                 else 0.0
             ),
             "max_gpu_uncovered_gap_ms": max(uncovered_gaps, default=0.0),
+            "collective_kind_mismatch_count": kind_mismatch_count,
         },
+        "stages": stages,
         "rank_summary": rank_summaries,
         "batches": batches,
         "collectives": collectives,
@@ -1446,9 +1837,14 @@ def aggregate_sglang(
         weight = stage_decode_weight(row) if stage == "decode_avg_per_token" else 1
         batch_counts[stage] += 1
         stage_weights[stage] += weight
-        batch_events, collector_source = profile_batch_kernel_events(
-            trace_data_cache[trace_file]["kernels"], row, stage
-        )
+        trace_data = trace_data_cache[trace_file]
+        batch_events = indexed_profile_batch_kernel_events(trace_data, row)
+        if batch_events is not None:
+            collector_source = "cuda_launch_correlation"
+        else:
+            batch_events, collector_source = profile_batch_kernel_events(
+                trace_data["kernels"], row, stage
+            )
         collector_boundary_source_counts[stage][collector_source] += 1
         primary_start_us = safe_float(
             row.get("gpu_start_profile_us"), default=-1.0
@@ -1588,6 +1984,67 @@ def aggregate_sglang(
     }
 
 
+def apply_rank_critical_path_attribution(
+    sglang: dict[str, Any],
+    rank_collective_skew: dict[str, Any],
+) -> None:
+    """Make the main AIC-aligned view causal across rank synchronization.
+
+    The raw profiler view remains unchanged.  For each paired collective, the
+    main view replaces the selected rank's kernel duration with the interval
+    from last arrival to last completion.  Removed rendezvous wait is assigned
+    to the preceding MoE critical path, or to an explicit non-MoE arrival-wait
+    family when no MoE work precedes that collective.
+    """
+
+    rank_stages = rank_collective_skew.get("stages") or {}
+    for stage in STAGE_ORDER:
+        sglang_stage = (sglang.get("stages") or {}).get(stage) or {}
+        aligned = dict(sglang_stage.get("aic_aligned_family_ms") or {})
+        sglang_stage["raw_aic_aligned_family_ms"] = dict(sorted(aligned.items()))
+        attribution = dict(rank_stages.get(stage) or {})
+        if safe_int(attribution.get("collective_count")) <= 0:
+            sglang_stage["critical_path_attribution"] = attribution
+            continue
+
+        communication_delta_ms = safe_float(
+            attribution.get("communication_delta_ms")
+        )
+        aligned["Communication/reduce"] = max(
+            safe_float(aligned.get("Communication/reduce"))
+            + communication_delta_ms,
+            0.0,
+        )
+        moe_wait_ms = safe_float(attribution.get("moe_attributed_wait_ms"))
+        if moe_wait_ms > 0.0:
+            aligned["MoE"] = safe_float(aligned.get("MoE")) + moe_wait_ms
+        non_moe_wait_ms = safe_float(
+            attribution.get("non_moe_arrival_wait_ms")
+        )
+        if non_moe_wait_ms > 0.0:
+            aligned["Rank arrival wait (non-MoE)"] = (
+                safe_float(aligned.get("Rank arrival wait (non-MoE)"))
+                + non_moe_wait_ms
+            )
+        attribution["raw_aic_aligned_total_ms"] = sum(
+            safe_float(value)
+            for value in sglang_stage["raw_aic_aligned_family_ms"].values()
+        )
+        attribution["critical_path_aic_aligned_total_ms"] = sum(
+            safe_float(value) for value in aligned.values()
+        )
+        attribution["view_contract"] = (
+            "per_collective_last_arrival_causal_attribution"
+        )
+        sglang_stage["critical_path_attribution"] = attribution
+        sglang_stage["aic_aligned_family_ms"] = dict(sorted(aligned.items()))
+        sglang_stage["aic_aligned_total_ms"] = sum(aligned.values())
+
+    sglang["aic_aligned_view"] = (
+        "per_collective_last_arrival_causal_critical_path"
+    )
+
+
 def fp8_attributed_family_comparison(
     sglang_family: dict[str, float],
     aic_family: dict[str, float],
@@ -1658,9 +2115,12 @@ def aggregate_prefill_diagnostics(
         )
         entry["batch_count"] += 1
 
-        batch_events, _collector_source = profile_batch_kernel_events(
-            trace_data_cache[trace_file]["kernels"], row, "prefill_sum"
-        )
+        trace_data = trace_data_cache[trace_file]
+        batch_events = indexed_profile_batch_kernel_events(trace_data, row)
+        if batch_events is None:
+            batch_events, _collector_source = profile_batch_kernel_events(
+                trace_data["kernels"], row, "prefill_sum"
+            )
         families, _base_families = assign_sglang_batch_families(
             batch_events,
             "prefill_sum",
@@ -1967,7 +2427,14 @@ def write_markdown(
         "`sum(max(routed, shared))` rather than summing both CUDA streams, "
         "matching AIC `OverlapOp`. "
         "The main comparison and plots use a conservative AIC-aligned SGLang "
-        "view: raw SGLang FP8 quant kernels are preserved in diagnostics; only "
+        "critical-path view. The same collective is paired across all retained "
+        "ranks; communication is measured from the last rank arrival to the last "
+        "rank completion. Rendezvous wait embedded in the selected rank's "
+        "collective kernel is moved to the preceding MoE family when that interval "
+        "contains MoE work, matching AIC's highest-load-rank MoE contract. Other "
+        "arrival wait stays explicit as `Rank arrival wait (non-MoE)`. Raw rank-local "
+        "kernel totals remain in the diagnostics below. Raw SGLang FP8 quant "
+        "kernels are preserved in diagnostics; only "
         "quant that is confirmed to be included in the corresponding AIC "
         "collector/model boundary is folded into the compute family. "
         "Unconfirmed or known-missing quant remains explicit as "
@@ -1995,9 +2462,10 @@ def write_markdown(
             [
                 "## Per-Rank Collective Arrival Skew",
                 "",
-                "This view aligns the same prefill `hisim_batch_forward` range "
-                "across all retained rank traces. FlashInfer Lamport collective "
-                "kernel duration can include waiting for a late rank, so the "
+                "This view aligns the same prefill or decode `hisim_batch_forward` "
+                "range across all retained rank traces. NCCL, SGLang custom, and "
+                "FlashInfer collective kernel duration can include waiting for a "
+                "late rank, so the "
                 "diagnostic separates collective start spread (arrival skew), "
                 "collective end spread (post-collective convergence), and the "
                 "interval between adjacent collectives. `GPU-uncovered gap` is "
@@ -2018,9 +2486,10 @@ def write_markdown(
             [
                 "| Metric | Value |",
                 "|---|---:|",
-                f"| Prefill batches | {safe_int(rank_skew.get('batch_count'))} |",
+                f"| Profile batches | {safe_int(rank_skew.get('batch_count'))} |",
                 f"| Ranks | {safe_int(rank_skew.get('rank_count'))} |",
-                f"| Fused collectives | {safe_int(summary.get('collective_count'))} |",
+                f"| Matched collectives | {safe_int(summary.get('collective_count'))} |",
+                f"| Collective kind mismatches | {safe_int(summary.get('collective_kind_mismatch_count'))} |",
                 f"| Dominant late rank | `{summary.get('dominant_late_rank_label')}` |",
                 f"| Dominant late fraction | {safe_float(summary.get('dominant_late_fraction')):.1%} |",
                 f"| Mean arrival skew | {fmt_ms(summary.get('mean_arrival_skew_ms'))} ms |",
@@ -2060,17 +2529,20 @@ def write_markdown(
                 [
                     "### Largest Collective Arrival Skews",
                     "",
-                    "| Batch | Collective | Late rank | Arrival skew ms | End spread ms |",
-                    "|---:|---:|---|---:|---:|",
+                    "| Stage | Batch | Collective | Kind | Late rank | Arrival skew ms | Critical communication ms | Selected wait ms | Wait family |",
+                    "|---|---:|---:|---|---|---:|---:|---:|---|",
                 ]
             )
             for item in top_collectives:
                 lines.append(
-                    f"| {safe_int(item.get('batch_index'))} | "
+                    f"| `{item.get('stage')}` | {safe_int(item.get('batch_index'))} | "
                     f"{safe_int(item.get('collective_index'))} | "
+                    f"`{item.get('collective_kind')}` | "
                     f"`{item.get('late_rank_label')}` | "
                     f"{fmt_ms(item.get('arrival_skew_ms'))} | "
-                    f"{fmt_ms(item.get('end_spread_ms'))} |"
+                    f"{fmt_ms(item.get('critical_communication_ms'))} | "
+                    f"{fmt_ms(item.get('selected_wait_ms'))} | "
+                    f"{item.get('arrival_wait_family')} |"
                 )
             lines.append("")
 
@@ -2156,6 +2628,37 @@ def write_markdown(
             f"| `{stage}` | {source_text} | "
             f"{safe_int(s_stage.get('collector_boundary_added_kernel_count'))} | "
             f"{fmt_ms(s_stage.get('collector_boundary_added_kernel_ms'))} |"
+        )
+    lines.append("")
+
+    lines.extend(
+        [
+            "## Critical-Path Collective Attribution",
+            "",
+            "The two main PNGs use these adjusted SGLang values. `Selected kernel` "
+            "is the raw collective time on the batch-level selected rank. "
+            "`Critical communication` starts at the last rank arrival and ends "
+            "at the last rank completion. The removed rendezvous wait is moved "
+            "to its causal family without changing the total when the selected "
+            "kernel already spans the full barrier.",
+            "",
+            "| Stage | Collectives | Selected kernel ms | Critical communication ms | Reclassified wait ms | To MoE ms | To non-MoE wait ms |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for stage in STAGE_ORDER:
+        attribution = (
+            (sglang.get("stages") or {})
+            .get(stage, {})
+            .get("critical_path_attribution", {})
+        )
+        lines.append(
+            f"| `{stage}` | {safe_int(attribution.get('collective_count'))} | "
+            f"{fmt_ms(attribution.get('selected_collective_kernel_ms'))} | "
+            f"{fmt_ms(attribution.get('critical_communication_ms'))} | "
+            f"{fmt_ms(attribution.get('arrival_wait_reclassified_ms'))} | "
+            f"{fmt_ms(attribution.get('moe_attributed_wait_ms'))} | "
+            f"{fmt_ms(attribution.get('non_moe_arrival_wait_ms'))} |"
         )
     lines.append("")
 
@@ -2508,7 +3011,7 @@ def write_plot(out_path: Path, payload: dict[str, Any]) -> bool:
             [idx - width / 2 for idx in x],
             [sglang_family.get(family, 0.0) for family in families],
             width,
-            label="SGLang (AIC-aligned)",
+            label="SGLang (critical path, AIC-aligned)",
             color=colors["SGLang"],
         )
         ax.bar(
@@ -2560,7 +3063,7 @@ def write_stacked_plot(out_path: Path, payload: dict[str, Any]) -> bool:
         aic_family = (aic.get(stage) or {}).get("family_ms") or {}
         sglang_family = (sglang.get(stage) or {}).get("aic_aligned_family_ms") or {}
         families = ordered_families(sglang_family, aic_family)
-        labels = ["SGLang\nAIC-aligned", "AIC"]
+        labels = ["SGLang\ncritical path\nAIC-aligned", "AIC"]
         x_positions = [0, 1]
         bottoms = [0.0, 0.0]
         for family in families:
@@ -2776,7 +3279,10 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
     hisim_dir = Path(args.hisim_dir).resolve()
     compare_dir = Path(args.compare_dir).resolve()
     aic_rows = read_jsonl(hisim_dir / "aic_op_breakdown.jsonl")
-    profile_rows = read_jsonl(compare_dir / "torch_profile_batch_summary.jsonl")
+    profile_rows, profile_summary_refresh = load_current_profile_rows(
+        actual_dir,
+        compare_dir,
+    )
     trace_data_cache: dict[Path, dict[str, Any]] = {}
 
     aic = aggregate_aic(aic_rows)
@@ -2789,8 +3295,9 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
     rank_collective_skew = aggregate_rank_collective_skew(
         profile_rows, trace_data_cache
     )
+    apply_rank_critical_path_attribution(sglang, rank_collective_skew)
     return {
-        "schema": "hisim_aic_sglang_op_breakdown.v8",
+        "schema": "hisim_aic_sglang_op_breakdown.v9",
         "inputs": {
             "actual_dir": str(actual_dir),
             "hisim_dir": str(hisim_dir),
@@ -2799,6 +3306,7 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
             "torch_profile_batch_summary_jsonl": str(
                 compare_dir / "torch_profile_batch_summary.jsonl"
             ),
+            "torch_profile_summary_refresh": profile_summary_refresh,
         },
         "aic": aic,
         "sglang": sglang,

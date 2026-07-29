@@ -11,6 +11,8 @@ import socket
 from pathlib import Path
 import matplotlib.pyplot as plt
 
+from aic_database_fingerprint import aic_database_sha256
+
 # Define paths
 SCRIPT_DIR = Path(__file__).parent.resolve()
 ALIGN_RUNTIME_ROOT = Path(os.environ.get("ALIGN_RUNTIME_ROOT", "/workspace/hisim_align/hisim_sglang_align"))
@@ -73,6 +75,7 @@ ENV_DEFAULTS = {
     "AIC_DATABASE_MODE": "HYBRID",
     "SGLANG_EP_DISPATCH_ALGORITHM": "fake",
     "SGLANG_DISABLE_SHARED_EXPERTS_FUSION": "1",
+    "SGLANG_ENABLE_FLASHINFER_ALLREDUCE_FUSION": "0",
     "SGLANG_MOE_A2A_BACKEND": "none",
     "SGLANG_MOE_RUNNER_BACKEND": "auto",
     "AIC_WORKLOAD_DISTRIBUTION": "balanced",
@@ -550,6 +553,7 @@ def workload_text_candidate_fingerprint_payload(run_root: Path, env: dict) -> di
         "SGLANG_KV_CACHE_DTYPE",
         "SGLANG_EP_DISPATCH_ALGORITHM",
         "SGLANG_DISABLE_SHARED_EXPERTS_FUSION",
+        "SGLANG_ENABLE_FLASHINFER_ALLREDUCE_FUSION",
         "SGLANG_MOE_A2A_BACKEND",
         "SGLANG_MOE_RUNNER_BACKEND",
         "SGLANG_ENABLE_JIT_DEEPGEMM",
@@ -2152,7 +2156,7 @@ def is_actual_config_stale(run_root: Path, env: dict) -> bool:
         print(f"[sweeps] Trace config invalidated for {run_root.name}: SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM changed.")
         return True
 
-    # Compare EP dispatch algorithm & shared experts fusion
+    # Compare EP dispatch algorithm and fusion controls.
     current_ep = str(env.get("SGLANG_EP_DISPATCH_ALGORITHM", "fake"))
     past_ep = config.get("sglang_ep_dispatch_algorithm")
     if past_ep is not None and str(past_ep) != current_ep:
@@ -2167,6 +2171,24 @@ def is_actual_config_stale(run_root: Path, env: dict) -> bool:
         if past_fusion_str != current_fusion_str:
             print(f"[sweeps] Trace config invalidated for {run_root.name}: SGLANG_DISABLE_SHARED_EXPERTS_FUSION changed ({past_fusion_str!r} -> {current_fusion_str!r}).")
             return True
+
+    current_allreduce_fusion = _truthy(
+        env.get("SGLANG_ENABLE_FLASHINFER_ALLREDUCE_FUSION", "0")
+    )
+    past_allreduce_fusion = config.get(
+        "sglang_enable_flashinfer_allreduce_fusion"
+    )
+    if (
+        past_allreduce_fusion is None
+        or bool(past_allreduce_fusion) != current_allreduce_fusion
+    ):
+        print(
+            f"[sweeps] Trace config invalidated for {run_root.name}: "
+            "SGLANG_ENABLE_FLASHINFER_ALLREDUCE_FUSION changed or was not "
+            f"recorded ({past_allreduce_fusion!r} -> "
+            f"{current_allreduce_fusion!r})."
+        )
+        return True
 
     manual_attention = str(env.get("SGLANG_ATTENTION_BACKEND", "") or "").strip()
     if manual_attention and config.get("attention_backend") != manual_attention:
@@ -2233,6 +2255,21 @@ def is_aic_config_stale(run_root: Path, env: dict) -> bool:
     """Check if AIC replay predictor config has changed (e.g. GPU model or workload distribution)."""
     config = find_event(run_root / "hisim_aic" / "events.jsonl", "hisim_aic_predictor_config")
     if not config:
+        return True
+
+    current_database_sha256 = aic_database_sha256(
+        str(env.get("AIC_DATABASE_PATH", "") or "") or None,
+        device_name=str(env.get("AIC_DEVICE_NAME", "h100_pcie")),
+        backend="sglang",
+        backend_version=str(env.get("AIC_BACKEND_VERSION", "0.5.9")),
+    )
+    past_database_sha256 = config.get("database_sha256")
+    if current_database_sha256 and past_database_sha256 != current_database_sha256:
+        print(
+            f"[sweeps] AIC replay config invalidated for {run_root.name}: "
+            "performance database content changed "
+            f"({past_database_sha256!r} -> {current_database_sha256!r})"
+        )
         return True
 
     workload_path_value = str(env.get("CANONICAL_WORKLOAD_PATH", "") or "").strip()
@@ -3065,7 +3102,9 @@ def run_pipeline(
     if collection_only:
         # The GPU phase materializes only physical raw/actual artifacts.  Keep
         # every replay, simulator, compare, visualization, and report step for
-        # the later CPU phase even when collection was refreshed.
+        # the later CPU phase even when collection was refreshed.  The explicit
+        # phase marker tells the shell pipeline that "skip" means "defer", not
+        # "reuse and require an already-materialized CPU artifact".
         env["SKIP_REPLAY"] = "1"
         env["SKIP_COMPARE"] = "1"
         env["SKIP_AIC_REPLAY"] = "1"

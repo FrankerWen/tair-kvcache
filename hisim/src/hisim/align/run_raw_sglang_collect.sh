@@ -68,6 +68,7 @@ EP_DISPATCH_ALGORITHM="${EP_DISPATCH_ALGORITHM:-}"
 INIT_EXPERT_LOCATION="${INIT_EXPERT_LOCATION:-}"
 EXPERT_DISTRIBUTION_RECORDER_MODE="${EXPERT_DISTRIBUTION_RECORDER_MODE:-}"
 EXPERT_DISTRIBUTION_RECORDER_BUFFER_SIZE="${EXPERT_DISTRIBUTION_RECORDER_BUFFER_SIZE:-}"
+EXPERT_DISTRIBUTION_RECORDER_DIR="${EXPERT_DISTRIBUTION_RECORDER_DIR:-${RAW_DIR}/expert_distribution_recorder}"
 ENABLE_EXPERT_DISTRIBUTION_METRICS="${ENABLE_EXPERT_DISTRIBUTION_METRICS:-0}"
 DISABLE_SHARED_EXPERTS_FUSION="${DISABLE_SHARED_EXPERTS_FUSION:-0}"
 DISABLE_OVERLAP_SCHEDULE="${DISABLE_OVERLAP_SCHEDULE:-1}"
@@ -77,6 +78,7 @@ REAL_CUDA_VISIBLE_DEVICES="${REAL_CUDA_VISIBLE_DEVICES:-4}"
 CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-${REAL_CUDA_VISIBLE_DEVICES}}"
 SGLANG_ENABLE_JIT_DEEPGEMM="${SGLANG_ENABLE_JIT_DEEPGEMM:-0}"
 SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM="${SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM:-0}"
+SGLANG_ENABLE_FLASHINFER_ALLREDUCE_FUSION="${SGLANG_ENABLE_FLASHINFER_ALLREDUCE_FUSION:-0}"
 SGLANG_MOE_A2A_BACKEND="${SGLANG_MOE_A2A_BACKEND:-none}"
 SGLANG_MOE_RUNNER_BACKEND="${SGLANG_MOE_RUNNER_BACKEND:-auto}"
 FORCE_PREPARE_MODEL="${FORCE_PREPARE_MODEL:-0}"
@@ -257,6 +259,7 @@ export RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP
 export RAW_SGLANG_STREAM
 export EP_DISPATCH_ALGORITHM
 export INIT_EXPERT_LOCATION
+export SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR="${EXPERT_DISTRIBUTION_RECORDER_DIR}"
 export EXPERT_DISTRIBUTION_RECORDER_MODE
 export EXPERT_DISTRIBUTION_RECORDER_BUFFER_SIZE
 export ENABLE_EXPERT_DISTRIBUTION_METRICS
@@ -268,6 +271,7 @@ export REAL_CUDA_VISIBLE_DEVICES
 export CUDA_VISIBLE_DEVICES
 export SGLANG_ENABLE_JIT_DEEPGEMM
 export SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM
+export SGLANG_ENABLE_FLASHINFER_ALLREDUCE_FUSION
 export TP_SIZE
 export EP_SIZE
 export DP_SIZE
@@ -340,6 +344,9 @@ row = {
     "sglang_random_seed": int(os.environ.get("SGLANG_RANDOM_SEED", "1")),
     "sglang_ep_dispatch_algorithm": os.environ.get("SGLANG_EP_DISPATCH_ALGORITHM", "fake"),
     "sglang_disable_shared_experts_fusion": os.environ.get("SGLANG_DISABLE_SHARED_EXPERTS_FUSION", "1"),
+    "sglang_enable_flashinfer_allreduce_fusion": os.environ.get(
+        "SGLANG_ENABLE_FLASHINFER_ALLREDUCE_FUSION", "0"
+    ) == "1",
     "canonical_workload_path": workload_path or None,
     "workload_sha256": workload_manifest.get("workload_sha256"),
     "workload_content_sha256": workload_manifest.get("content_sha256"),
@@ -453,6 +460,10 @@ if [[ "${SGLANG_DISABLE_SHARED_EXPERTS_FUSION:-0}" == "1" ]]; then
   SERVER_ARGS+=(--disable-shared-experts-fusion)
 fi
 
+if [[ "${SGLANG_ENABLE_FLASHINFER_ALLREDUCE_FUSION}" == "1" ]]; then
+  SERVER_ARGS+=(--enable-flashinfer-allreduce-fusion)
+fi
+
 
 if ! command -v setsid >/dev/null 2>&1; then
   echo "setsid is required to isolate and clean up the SGLang server process group." >&2
@@ -530,6 +541,18 @@ if [[ "${SERVER_READY}" != "1" ]]; then
   echo "Timed out waiting for raw SGLang server. Tail of ${SERVER_LOG}:" >&2
   tail -n 120 "${SERVER_LOG}" >&2 || true
   exit 1
+fi
+
+if [[ -n "${EXPERT_DISTRIBUTION_RECORDER_MODE}" ]]; then
+  if [[ -d "${EXPERT_DISTRIBUTION_RECORDER_DIR}" ]] \
+      && find "${EXPERT_DISTRIBUTION_RECORDER_DIR}" -mindepth 1 -print -quit | grep -q .; then
+    echo "Expert recorder directory must be empty: ${EXPERT_DISTRIBUTION_RECORDER_DIR}" >&2
+    exit 1
+  fi
+  mkdir -p "${EXPERT_DISTRIBUTION_RECORDER_DIR}"
+  curl -fsS --max-time 30 -X POST \
+    "http://${HOST}:${RAW_PORT}/start_expert_distribution_record" \
+    >"${RAW_DIR}/expert_distribution_recorder.start.log"
 fi
 
 case "${WORKLOAD_MODE}" in
@@ -619,6 +642,23 @@ case "${WORKLOAD_MODE}" in
     exit 1
     ;;
 esac
+
+if [[ -n "${EXPERT_DISTRIBUTION_RECORDER_MODE}" ]]; then
+  curl -fsS --max-time 30 -X POST \
+    "http://${HOST}:${RAW_PORT}/stop_expert_distribution_record" \
+    >"${RAW_DIR}/expert_distribution_recorder.stop.log"
+  curl -fsS --max-time 120 -X POST \
+    "http://${HOST}:${RAW_PORT}/dump_expert_distribution_record" \
+    >"${RAW_DIR}/expert_distribution_recorder.dump.log"
+  recorder_file_count="$(
+    find "${EXPERT_DISTRIBUTION_RECORDER_DIR}" -maxdepth 1 -type f \
+      -name 'expert_distribution_recorder_*.pt' -printf '.' | wc -c
+  )"
+  if [[ "${recorder_file_count}" -ne "${EP_SIZE}" ]]; then
+    echo "Expected ${EP_SIZE} expert recorder files, found ${recorder_file_count} under ${EXPERT_DISTRIBUTION_RECORDER_DIR}" >&2
+    exit 1
+  fi
+fi
 
 # Do not let a completed raw server leave TP/EP worker ranks on the GPUs used by
 # the next sweep phase or point.

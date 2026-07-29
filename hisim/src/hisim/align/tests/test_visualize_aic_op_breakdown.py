@@ -8,6 +8,7 @@ from hisim.align.visualize_aic_op_breakdown import (
     aic_aligned_sglang_family_ms,
     assign_sglang_decode_families,
     decode_moe_overlap_metrics,
+    profile_summary_staleness,
     profile_batch_kernel_events,
     sglang_kernel_family,
 )
@@ -316,13 +317,13 @@ def test_rank_collective_skew_reconstructs_repeated_host_gap(tmp_path):
         if rank1:
             kernels = [
                 ("allreduce_fusion_kernel_oneshot_lamport", 1090.0, 20.0, 1),
-                ("local_gemm", 1120.0, 100.0, 2),
+                ("fused_moe_kernel", 1120.0, 100.0, 2),
                 ("allreduce_fusion_kernel_oneshot_lamport", 1490.0, 20.0, 3),
             ]
         else:
             kernels = [
                 ("allreduce_fusion_kernel_oneshot_lamport", 1000.0, 110.0, 1),
-                ("local_gemm", 1120.0, 100.0, 2),
+                ("fused_moe_kernel", 1120.0, 100.0, 2),
                 ("allreduce_fusion_kernel_oneshot_lamport", 1300.0, 210.0, 3),
             ]
         trace_events = [
@@ -392,6 +393,12 @@ def test_rank_collective_skew_reconstructs_repeated_host_gap(tmp_path):
     assert result["summary"]["dominant_late_fraction"] == pytest.approx(1.0)
     assert result["summary"]["max_arrival_skew_ms"] == pytest.approx(0.190)
     assert result["summary"]["mean_end_spread_ms"] == pytest.approx(0.0)
+    attribution = result["stages"]["prefill_sum"]
+    assert attribution["selected_collective_kernel_ms"] == pytest.approx(0.320)
+    assert attribution["critical_communication_ms"] == pytest.approx(0.040)
+    assert attribution["arrival_wait_reclassified_ms"] == pytest.approx(0.280)
+    assert attribution["moe_attributed_wait_ms"] == pytest.approx(0.190)
+    assert attribution["non_moe_arrival_wait_ms"] == pytest.approx(0.090)
     interval = result["intervals"][0]
     rank1_interval = next(
         item for item in interval["ranks"] if item["rank_label"] == "TP1/EP1"
@@ -400,3 +407,26 @@ def test_rank_collective_skew_reconstructs_repeated_host_gap(tmp_path):
     assert rank1_interval["kernel_sum_ms"] == pytest.approx(0.100)
     assert rank1_interval["gpu_busy_ms"] == pytest.approx(0.100)
     assert rank1_interval["gpu_uncovered_gap_ms"] == pytest.approx(0.280)
+
+
+def test_profile_summary_staleness_rejects_old_trace_references(tmp_path):
+    actual_dir = tmp_path / "actual"
+    profile_dir = actual_dir / "torch_profile"
+    profile_dir.mkdir(parents=True)
+    current_trace = profile_dir / "current-TP-0.trace.json"
+    current_trace.write_text("{}", encoding="utf-8")
+    (actual_dir / "torch_profile_manifest.json").write_text(
+        json.dumps({"trace_files": [str(current_trace)]}),
+        encoding="utf-8",
+    )
+    stale_rows = [
+        {
+            "profile_trace_file": str(profile_dir / "old-TP-0.trace.json"),
+            "profile_rank_summaries": [],
+        }
+    ]
+
+    stale, reason = profile_summary_staleness(actual_dir, stale_rows)
+
+    assert stale is True
+    assert reason == "profile_summary_references_missing_trace"
