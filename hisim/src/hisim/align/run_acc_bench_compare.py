@@ -1207,7 +1207,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cuda-visible-devices", default=env_str("CUDA_VISIBLE_DEVICES", env_str("REAL_CUDA_VISIBLE_DEVICES", "4")))
     parser.add_argument("--server-ready-timeout", type=int, default=int(env_str("SERVER_READY_TIMEOUT", "180")))
     parser.add_argument("--acc-bench-client-timeout", type=int, default=int(env_str("ACC_BENCH_CLIENT_TIMEOUT", env_str("CLIENT_TIMEOUT", "180"))))
-    parser.add_argument("--acc-real-warmup-requests", type=int, default=int(env_str("ACC_REAL_WARMUP_REQUESTS", env_str("RAW_SGLANG_WARMUP_REQUESTS", "3"))))
+    parser.add_argument(
+        "--acc-real-warmup-requests",
+        type=int,
+        default=int(
+            env_str(
+                "ACC_REAL_WARMUP_REQUESTS",
+                env_str("RAW_SGLANG_WARMUP_REQUESTS", "2"),
+            )
+        ),
+    )
     parser.add_argument("--acc-sim-warmup-requests", type=int, default=int(env_str("ACC_SIM_WARMUP_REQUESTS", "0")))
     parser.add_argument("--acc-bench-flush-cache", action=argparse.BooleanOptionalAction, default=env_bool("ACC_BENCH_FLUSH_CACHE", False))
     parser.add_argument("--disable-overlap-schedule", action=argparse.BooleanOptionalAction, default=env_bool("DISABLE_OVERLAP_SCHEDULE", False))
@@ -1625,6 +1634,7 @@ def main() -> int:
             shutil.rmtree(hisim_output_dir)
         hisim_env = dict(env)
         hisim_env["HISIM_OUTPUT_DIR"] = str(hisim_output_dir)
+        hisim_env["HISIM_SIMULATION_MODE"] = "OFFLINE"
         hisim_env["HISIM_SGLANG_CMP_OUT_DIR"] = str(args.hisim_dir)
         hisim_env["HISIM_SGLANG_CMP_SOURCE"] = "hisim_acc_actual_duration"
         hisim_env["HISIM_CONFIG_PATH"] = str(hisim_config_path)
@@ -1754,6 +1764,7 @@ def main() -> int:
         shutil.rmtree(sim_output_dir)
     sim_env = dict(env)
     sim_env["HISIM_OUTPUT_DIR"] = str(sim_output_dir)
+    sim_env["HISIM_SIMULATION_MODE"] = "OFFLINE"
     sim_env["HISIM_SGLANG_CMP_OUT_DIR"] = str(args.sim_dir)
     sim_env["HISIM_CONFIG_PATH"] = str(sim_config_path)
     sim_env.setdefault("SGLANG_USE_CPU_ENGINE", os.environ.get("SGLANG_USE_CPU_ENGINE", "0"))

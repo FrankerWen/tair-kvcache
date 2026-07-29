@@ -6,6 +6,7 @@ import pytest
 from compare_traces import (
     collapse_torch_profile_rank_summaries,
     profile_rank_from_trace_path,
+    torch_profile_source,
     torch_profile_trace_files,
 )
 from hisim.align.run_sweeps import (
@@ -82,6 +83,39 @@ def test_profile_trace_files_prefer_per_rank_over_merged(tmp_path):
     assert torch_profile_trace_files(tmp_path) == sorted(
         [rank0.resolve(), rank1.resolve()]
     )
+
+
+def test_incremental_profile_sidecar_wins_without_replacing_actual_events(tmp_path):
+    actual_events = [{"event": "batch_forward", "rid": "measured"}]
+    sidecar = tmp_path / "op_profile"
+    profile_dir = sidecar / "torch_profile"
+    profile_dir.mkdir(parents=True)
+    trace = profile_dir / "p-TP-0.trace.json.gz"
+    trace.write_bytes(b"placeholder")
+    (sidecar / "torch_profile_manifest.json").write_text(
+        json.dumps({"trace_files": [str(trace)]}),
+        encoding="utf-8",
+    )
+    sidecar_events = [
+        {
+            "event": "actual_torch_profile_probe_request_begin",
+            "rid_list": ["actual_op_profile_probe_0"],
+        }
+    ]
+    (sidecar / "events.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in sidecar_events) + "\n",
+        encoding="utf-8",
+    )
+
+    profile_root, profile_events, source = torch_profile_source(
+        tmp_path,
+        actual_events,
+    )
+
+    assert profile_root == sidecar
+    assert profile_events == sidecar_events
+    assert source == "incremental_sidecar"
+    assert actual_events == [{"event": "batch_forward", "rid": "measured"}]
 
 
 def test_multi_rank_profile_selects_critical_path_without_summing():

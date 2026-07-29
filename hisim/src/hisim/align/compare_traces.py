@@ -3878,6 +3878,28 @@ def torch_profile_trace_files(actual_dir: Path) -> list[Path]:
     return rank_files or out
 
 
+def torch_profile_source(
+    actual_dir: Path,
+    actual_events: list[dict[str, Any]],
+) -> tuple[Path, list[dict[str, Any]], str]:
+    """Resolve inline or incremental sidecar profiler artifacts.
+
+    Incremental operator profiling must not replace the measured actual trace,
+    request rows, or client metrics.  A sidecar under ``actual/op_profile`` can
+    therefore provide only the excluded same-shape profiler probe and its torch
+    traces, while batch semantics continue to come from the original actual
+    collection.
+    """
+    sidecar_dir = actual_dir / "op_profile"
+    sidecar_manifest = sidecar_dir / "torch_profile_manifest.json"
+    sidecar_events = sidecar_dir / "events.jsonl"
+    if sidecar_manifest.is_file() and sidecar_events.is_file():
+        rows = event_log.load_jsonl(sidecar_events)
+        if rows and torch_profile_trace_files(sidecar_dir):
+            return sidecar_dir, rows, "incremental_sidecar"
+    return actual_dir, actual_events, "inline_actual"
+
+
 def profile_rank_from_trace_path(path: Path) -> dict[str, int] | None:
     name = path.name
     tp_match = re.search(r"(?:^|-)TP-(\d+)(?:-|\.)", name)
@@ -4063,11 +4085,15 @@ def build_torch_profile_batch_summary(
     actual_base_s: float,
     actual_batches: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    trace_files = torch_profile_trace_files(actual_dir)
+    profile_dir, profile_events, profile_source = torch_profile_source(
+        actual_dir,
+        actual_events,
+    )
+    trace_files = torch_profile_trace_files(profile_dir)
     if not trace_files:
         return []
 
-    anchor_s = actual_profile_probe_anchor_s(actual_events, actual_base_s)
+    anchor_s = actual_profile_probe_anchor_s(profile_events, actual_base_s)
     summaries: list[dict[str, Any]] = []
     summary_index = 0
     for trace_file in trace_files:
@@ -4192,6 +4218,8 @@ def build_torch_profile_batch_summary(
             row = {
                 "index": summary_index,
                 "source": "torch_profile_batch_summary",
+                "profile_artifact_source": profile_source,
+                "profile_artifact_dir": str(profile_dir),
                 "profile_trace_file": str(trace_file),
                 "profile_rank": profile_rank_from_trace_path(trace_file)
                 or {field: 0 for field in RANK_FIELDS},

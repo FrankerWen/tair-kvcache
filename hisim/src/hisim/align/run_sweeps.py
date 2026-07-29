@@ -56,9 +56,13 @@ ENV_DEFAULTS = {
     "MEM_FRACTION_STATIC": "0.8",
     "CHUNKED_PREFILL_SIZE": "8192",
     "REPLAY_OUTPUT_LENGTH_SOURCE": "requested",
-    "ACTUAL_SGLANG_WARMUP_REQUESTS": "3",
+    "ACTUAL_SGLANG_WARMUP_REQUESTS": "2",
     "ACTUAL_SGLANG_FLUSH_CACHE_AFTER_WARMUP": "1",
     "ACTUAL_SGLANG_WARMUP_RID_PREFIX": "actual_warmup",
+    "ACTUAL_SGLANG_TORCH_PROFILE": "1",
+    "ACTUAL_SGLANG_TORCH_PROFILE_ACTIVITIES": "CPU,GPU",
+    "ACTUAL_SGLANG_TORCH_PROFILE_PREFIX": "actual_profile",
+    "ACTUAL_SGLANG_PROFILE_RID_PREFIX": "actual_profile_probe",
     "ACTUAL_SGLANG_CUDA_TIMING_MODE": "off",
     "ACTUAL_SGLANG_STREAM": "1",
     "HISIM_REPLAY_DURATION_SOURCE": "torch_profile_gpu_kernel_total",
@@ -85,7 +89,7 @@ ENV_DEFAULTS = {
     "SKIP_COLLECT": "1",
     "SKIP_REPLAY": "0",
     "SKIP_COMPARE": "0",
-    "RAW_SGLANG_WARMUP_REQUESTS": "3",
+    "RAW_SGLANG_WARMUP_REQUESTS": "2",
     "RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP": "1",
     "RAW_SGLANG_STREAM": "1",
     "MAPE_USE_RAW": "1",
@@ -99,7 +103,7 @@ ENV_DEFAULTS = {
     "ACC_BENCH_COMPARE": "1",
     "ACC_BENCH_REAL_PORT": "31020",
     "ACC_BENCH_SIM_PORT": "31022",
-    "ACC_REAL_WARMUP_REQUESTS": "3",
+    "ACC_REAL_WARMUP_REQUESTS": "2",
     "ACC_SIM_WARMUP_REQUESTS": "0",
     "ACC_BENCH_FLUSH_CACHE": "0",
     "BENCH_REQUEST_ID_PREFIX": "acc_bench",
@@ -371,6 +375,7 @@ POINT_WORKLOAD_CONTENT_OVERRIDES: dict[str, dict[str, str]] = {}
 WORKLOAD_TEXT_RETRY_EXIT_CODE = 86
 WORKLOAD_TEXT_STATE_FILENAME = "workload_text_validation.json"
 WORKLOAD_TEXT_GUARD_POLICY = "first_token_strict.v1"
+EXECUTION_PHASES = ("all", "gpu", "cpu")
 WORKLOAD_TEXT_CANDIDATE_CACHE_SCHEMA = "hisim_workload_text_candidate_cache.v1"
 WORKLOAD_TEXT_CANDIDATE_FINGERPRINT_SCHEMA = (
     "hisim_workload_text_candidate_fingerprint.v1"
@@ -380,6 +385,39 @@ _WORKLOAD_TEXT_FILE_SHA_CACHE: dict[tuple[str, int, int], str] = {}
 
 def _truthy(value: object) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def apply_execution_phase_contract(
+    execution_phase: str,
+    environ: dict,
+) -> None:
+    """Make CPU processing fail closed against physical SGLang collection."""
+    if execution_phase not in EXECUTION_PHASES:
+        raise ValueError(
+            f"execution phase must be one of {EXECUTION_PHASES}; "
+            f"got {execution_phase!r}"
+        )
+    if execution_phase != "cpu":
+        return
+
+    incompatible_controls = (
+        "FORCE_RECOLLECT",
+        "FORCE_RAW_LEAD",
+        "ACC_BENCH_FORCE_RAW",
+    )
+    enabled = [name for name in incompatible_controls if _truthy(environ.get(name))]
+    if enabled:
+        raise ValueError(
+            "CPU execution phase cannot enable physical collection controls: "
+            + ", ".join(enabled)
+        )
+
+    environ["SKIP_COLLECT"] = "1"
+    environ["SKIP_RAW_SGLANG_COLLECT"] = "1"
+    environ["ACC_BENCH_REUSE_RAW"] = "1"
+    environ["ACC_BENCH_FORCE_RAW"] = "0"
+    environ["FORCE_RECOLLECT"] = "0"
+    environ["FORCE_RAW_LEAD"] = "0"
 
 
 def workload_text_validation_applicable(
@@ -1967,6 +2005,60 @@ def normalize_kv_cache_dtype(value: object) -> str:
     return text.upper()
 
 
+def actual_torch_profile_enabled(env: dict) -> bool:
+    if str(env.get("WORKLOAD_MODE") or "").strip() in {
+        "bench",
+        "bench_serving",
+    }:
+        return False
+    return _truthy(
+        env.get(
+            "ACTUAL_SGLANG_TORCH_PROFILE",
+            ENV_DEFAULTS["ACTUAL_SGLANG_TORCH_PROFILE"],
+        )
+    )
+
+
+def actual_torch_profile_available(run_root: Path) -> bool:
+    actual_dir = run_root / "actual"
+    manifest_path = actual_dir / "torch_profile_manifest.json"
+    manifest = _load_json_file(manifest_path) or {}
+    if manifest.get("event") != "actual_torch_profile_manifest":
+        return False
+
+    trace_files = []
+    for value in manifest.get("trace_files") or []:
+        path = Path(str(value))
+        if not path.is_absolute():
+            path = actual_dir / path
+        if path.is_file() and path.stat().st_size > 0:
+            trace_files.append(path)
+    if not trace_files:
+        profile_dir_value = str(manifest.get("profile_dir") or "").strip()
+        profile_dir = (
+            Path(profile_dir_value)
+            if profile_dir_value
+            else actual_dir / "torch_profile"
+        )
+        if not profile_dir.is_absolute():
+            profile_dir = actual_dir / profile_dir
+        trace_files = [
+            path
+            for path in profile_dir.rglob("*.trace.json*")
+            if path.is_file() and path.stat().st_size > 0
+        ]
+    if not trace_files:
+        return False
+
+    return (
+        find_event(
+            actual_dir / "events.jsonl",
+            "actual_torch_profile_manifest",
+        )
+        is not None
+    )
+
+
 def is_actual_config_stale(run_root: Path, env: dict) -> bool:
     """Check if actual trace collection config has changed.
 
@@ -2091,6 +2183,48 @@ def is_actual_config_stale(run_root: Path, env: dict) -> bool:
             f"KV cache dtype changed ({config.get('kv_cache_dtype')!r} -> {manual_kv!r})"
         )
         return True
+
+    expected_profile = actual_torch_profile_enabled(env)
+    past_profile = bool(config.get("actual_torch_profile_enabled", False))
+    if past_profile != expected_profile:
+        print(
+            f"[sweeps] Trace config invalidated for {run_root.name}: "
+            "ACTUAL_SGLANG_TORCH_PROFILE changed "
+            f"({past_profile!r} -> {expected_profile!r})"
+        )
+        return True
+    if expected_profile:
+        expected_activities = {
+            item.strip().upper()
+            for item in str(
+                env.get(
+                    "ACTUAL_SGLANG_TORCH_PROFILE_ACTIVITIES",
+                    ENV_DEFAULTS["ACTUAL_SGLANG_TORCH_PROFILE_ACTIVITIES"],
+                )
+            ).split(",")
+            if item.strip()
+        }
+        past_activities = {
+            item.strip().upper()
+            for item in str(
+                config.get("actual_torch_profile_activities") or ""
+            ).split(",")
+            if item.strip()
+        }
+        if past_activities != expected_activities:
+            print(
+                f"[sweeps] Trace config invalidated for {run_root.name}: "
+                "ACTUAL_SGLANG_TORCH_PROFILE_ACTIVITIES changed "
+                f"({sorted(past_activities)!r} -> "
+                f"{sorted(expected_activities)!r})"
+            )
+            return True
+        if not actual_torch_profile_available(run_root):
+            print(
+                f"[sweeps] Trace config invalidated for {run_root.name}: "
+                "profiler is enabled but its manifest or trace files are missing."
+            )
+            return True
 
     return False
 
@@ -2804,7 +2938,11 @@ def run_pipeline(
     mape_use_raw=False,
     raw_lead_ready=False,
     raw_lead_refreshed=False,
+    execution_phase="all",
 ):
+    if execution_phase not in EXECUTION_PHASES:
+        raise ValueError(f"unsupported execution phase: {execution_phase!r}")
+    collection_only = execution_phase == "gpu"
     scenario = SCENARIOS[scenario_key]
     method = METHODS[method_key]
     
@@ -2822,6 +2960,7 @@ def run_pipeline(
     env["COMPARE_DIR"] = str(run_root / "compare_semantic_two_axis")
     env["RAW_DIR"] = str(run_root / "raw_sglang")
     env["MAPE_USE_RAW"] = "1" if mape_use_raw else "0"
+    env["HISIM_SWEEP_EXECUTION_PHASE"] = execution_phase
     
     force_recollect = os.environ.get("FORCE_RECOLLECT", "0") == "1"
     existing_actual = actual_data_available(run_root)
@@ -2829,6 +2968,18 @@ def run_pipeline(
     existing_aic = aic_replay_available(run_root)
     
     actual_stale = is_actual_config_stale(run_root, env)
+    if (
+        collection_only
+        and existing_actual
+        and workload_text_validation_applicable(env, phase="actual")
+        and not workload_text_guard_matches(run_root, "actual", env)
+    ):
+        print(
+            f"[sweeps] GPU collection invalidated for {run_root.name}: "
+            "the actual stream-text guard is missing, failed, or belongs "
+            "to another workload."
+        )
+        actual_stale = True
     aic_stale = is_aic_config_stale(run_root, env)
 
     if (
@@ -2881,6 +3032,8 @@ def run_pipeline(
         env["GENERATE_OUTPUT_LEN"] = str(scenario["output_len"])
         # Configure recommended timing parameters for RPS serving workloads
         env["ACTUAL_SGLANG_CUDA_TIMING_MODE"] = "async"
+        # RPS profiler traces are prohibitively large and do not have the same
+        # shape-aligned op-breakdown contract as the single-batch probe.
         env["ACTUAL_SGLANG_TORCH_PROFILE"] = "0"
         env["HISIM_REPLAY_DURATION_SOURCE"] = "actual"
         if not actual_data_available(run_root) or force_recollect:
@@ -2908,6 +3061,15 @@ def run_pipeline(
         env["SKIP_AIC_COMPARE"] = "0"
     elif "SKIP_AIC_COMPARE" in os.environ:
         env["SKIP_AIC_COMPARE"] = os.environ["SKIP_AIC_COMPARE"]
+
+    if collection_only:
+        # The GPU phase materializes only physical raw/actual artifacts.  Keep
+        # every replay, simulator, compare, visualization, and report step for
+        # the later CPU phase even when collection was refreshed.
+        env["SKIP_REPLAY"] = "1"
+        env["SKIP_COMPARE"] = "1"
+        env["SKIP_AIC_REPLAY"] = "1"
+        env["SKIP_AIC_COMPARE"] = "1"
 
         
     # Remove old MAPE files before running pipeline to avoid returning stale cache on error
@@ -2980,6 +3142,7 @@ def run_pipeline(
                     mape_use_raw=mape_use_raw,
                     raw_lead_ready=True,
                     raw_lead_refreshed=True,
+                    execution_phase=execution_phase,
                 )
             print(
                 "[sweeps] Stream-text validation failed without a usable "
@@ -2992,6 +3155,41 @@ def run_pipeline(
             print(f"[sweeps] Error: run_align_pipeline.sh failed with returncode {res.returncode}!")
             print(f"[sweeps] Run log tail:\n" + "\n".join(res.stdout.splitlines()[-40:]))
             return None
+
+        if collection_only:
+            collection_issues = []
+            if not actual_data_available(run_root):
+                collection_issues.append("actual artifacts are incomplete")
+            if (
+                method_key == "single_batch"
+                and actual_torch_profile_enabled(env)
+                and not actual_torch_profile_available(run_root)
+            ):
+                collection_issues.append(
+                    "single-batch torch profiler artifacts are incomplete"
+                )
+            if is_actual_config_stale(run_root, env):
+                collection_issues.append(
+                    "actual artifacts do not match the current point config"
+                )
+            if (
+                workload_text_validation_applicable(env, phase="actual")
+                and not workload_text_guard_matches(run_root, "actual", env)
+            ):
+                collection_issues.append(
+                    "actual stream-text guard is missing or stale"
+                )
+            if collection_issues:
+                print(
+                    f"[sweeps] GPU collection validation failed for "
+                    f"{run_root.name}: {'; '.join(collection_issues)}"
+                )
+                return None
+            return {
+                "schema": "hisim_gpu_collection_point.v1",
+                "run_root": str(run_root),
+                "ok": True,
+            }
         
         # Verify result output
         if not mape_json_path.exists():
@@ -5027,8 +5225,29 @@ def main():
         choices=sorted(SCENARIOS),
         help="Scenario to run.",
     )
+    parser.add_argument(
+        "--scenarios",
+        nargs="+",
+        default=None,
+        choices=sorted(SCENARIOS),
+        help="Configured scenario set to run.",
+    )
     parser.add_argument("--method", type=str, default=None, choices=["single_batch", "rps"], help="Method to run (single_batch or rps).")
+    parser.add_argument(
+        "--methods",
+        nargs="+",
+        default=None,
+        choices=["single_batch", "rps"],
+        help="Configured method set to run.",
+    )
     parser.add_argument("--point", type=int, default=None, help="Sweep point value (e.g. Batch Size or RPS).")
+    parser.add_argument(
+        "--points",
+        nargs="+",
+        type=int,
+        default=None,
+        help="Configured sweep point set to run.",
+    )
     parser.add_argument(
         "--chain",
         choices=["acc", "acc-debug", "debug", "all"],
@@ -5044,8 +5263,19 @@ def main():
     parser.add_argument("--debug-only", action="store_true", help="Compatibility alias for --chain acc-debug; standalone debug is no longer a product chain.")
     parser.add_argument("--op-breakdown-only", action="store_true", help="Only rebuild compare_aic/op_breakdown_visual from existing actual/compare/AIC replay artifacts.")
     parser.add_argument("--MAPE_use_raw", action="store_true", default=True, help="Use raw-vs-HiSim MAPE and enable raw collection/reuse. Set SKIP_RAW_SGLANG_COLLECT=0 to force raw recollection.")
+    parser.add_argument(
+        "--execution-phase",
+        choices=EXECUTION_PHASES,
+        default="all",
+        help=(
+            "Execution stage: all keeps the legacy per-point pipeline; "
+            "gpu collects raw/actual artifacts only; cpu reuses physical "
+            "artifacts and runs replay, simulation, compare, and reports."
+        ),
+    )
     args = parser.parse_args()
     try:
+        apply_execution_phase_contract(args.execution_phase, os.environ)
         validate_model_parallel_config(os.environ)
         validate_parallel_sweep_config(os.environ)
     except (TypeError, ValueError) as exc:
@@ -5060,22 +5290,73 @@ def main():
     if args.chain in ("debug", "all"):
         print(f"[sweeps] Legacy --chain {args.chain!r} resolved to --chain acc-debug.")
         args.chain = "acc-debug"
+    if args.execution_phase != "all" and (
+        args.report_only or args.op_breakdown_only
+    ):
+        parser.error(
+            "--execution-phase gpu/cpu cannot be combined with "
+            "--report-only or --op-breakdown-only"
+        )
+    for singular, plural in (
+        ("scenario", "scenarios"),
+        ("method", "methods"),
+        ("point", "points"),
+    ):
+        if getattr(args, singular) is not None and getattr(args, plural) is not None:
+            parser.error(f"--{singular} and --{plural} are mutually exclusive")
+    if args.points is not None and (
+        any(point <= 0 for point in args.points)
+        or len(args.points) != len(set(args.points))
+    ):
+        parser.error("--points must contain unique positive integers")
+    if args.scenarios is not None and len(args.scenarios) != len(set(args.scenarios)):
+        parser.error("--scenarios must not contain duplicates")
+    if args.methods is not None and len(args.methods) != len(set(args.methods)):
+        parser.error("--methods must not contain duplicates")
     run_debug_chain = args.chain == "acc-debug"
     run_acc_chain = args.chain in ("acc", "acc-debug")
     if run_acc_chain and env_enabled("SKIP_ACC_BENCH"):
         run_acc_chain = False
     
-    # Check if single point parameters are specified
-    has_single_point = (args.scenario is not None or args.method is not None or args.point is not None)
+    # Check if a custom target set is specified.
+    has_custom_target = any(
+        value is not None
+        for value in (
+            args.scenario,
+            args.scenarios,
+            args.method,
+            args.methods,
+            args.point,
+            args.points,
+        )
+    )
     
-    if not args.pilot and not args.full and not has_single_point and not args.op_breakdown_only and not args.report_only:
-        print("Please specify --pilot, --full, --report-only, --op-breakdown-only, --acc-bench-only with a target, or at least one of --scenario/--method/--point.")
+    if not args.pilot and not args.full and not has_custom_target and not args.op_breakdown_only and not args.report_only:
+        print("Please specify --pilot, --full, --report-only, --op-breakdown-only, --acc-bench-only with a target, or at least one custom target option.")
         sys.exit(1)
         
-    if has_single_point:
-        sweep_points = [args.point] if args.point is not None else [1, 2, 4, 8, 16, 24, 32]
-        target_scenarios = [args.scenario] if args.scenario else list(SCENARIOS)
-        target_methods = [args.method] if args.method else ["single_batch", "rps"]
+    if has_custom_target:
+        sweep_points = (
+            list(args.points)
+            if args.points is not None
+            else [args.point]
+            if args.point is not None
+            else [1, 2, 4, 8, 16, 24, 32]
+        )
+        target_scenarios = (
+            list(args.scenarios)
+            if args.scenarios is not None
+            else [args.scenario]
+            if args.scenario is not None
+            else list(SCENARIOS)
+        )
+        target_methods = (
+            list(args.methods)
+            if args.methods is not None
+            else [args.method]
+            if args.method is not None
+            else ["single_batch", "rps"]
+        )
         print(
             f"[sweeps] Running custom sweep: Scenarios={target_scenarios}, "
             f"Methods={target_methods}, Points={sweep_points}, Chain={args.chain}..."
@@ -5105,6 +5386,47 @@ def main():
             print(f"[sweeps] Warning: {len(failures)} op breakdown rebuilds failed: {failures}")
             sys.exit(1)
         print("[sweeps] Op breakdown visuals rebuilt successfully.")
+        return
+
+    if args.execution_phase == "gpu":
+        failures = []
+        print(
+            "[sweeps] GPU phase order: materialize raw lead and actual "
+            "artifacts for every selected point; defer all replay/simulation/"
+            "compare/report work."
+        )
+        for method_key in target_methods:
+            for scenario_key in target_scenarios:
+                for pt in sweep_points:
+                    raw_lead_ready = ensure_raw_lead_point(
+                        scenario_key,
+                        method_key,
+                        pt,
+                    )
+                    if not raw_lead_ready:
+                        failures.append(
+                            (scenario_key, method_key, pt, "raw_lead")
+                        )
+                        continue
+                    collection = run_pipeline(
+                        scenario_key,
+                        method_key,
+                        pt,
+                        mape_use_raw=args.MAPE_use_raw,
+                        raw_lead_ready=True,
+                        execution_phase="gpu",
+                    )
+                    if not collection:
+                        failures.append(
+                            (scenario_key, method_key, pt, "actual")
+                        )
+        if failures:
+            print(
+                f"[sweeps] GPU collection phase failed for "
+                f"{len(failures)} point stages: {failures}"
+            )
+            raise SystemExit(1)
+        print("[sweeps] GPU collection phase completed successfully.")
         return
 
     db_path = report_output_path("sweep_results.json")
@@ -5346,6 +5668,7 @@ def main():
                             mape_use_raw=args.MAPE_use_raw,
                             raw_lead_ready=raw_lead_ready,
                             raw_lead_refreshed=raw_lead_refreshed,
+                            execution_phase=args.execution_phase,
                         )
                         if run_data:
                             results[method_key][scenario_key][str(pt)] = run_data
@@ -5392,6 +5715,8 @@ def main():
         acc_results=acc_results,
     )
     print(f"[sweeps] Report regenerated: {report_path}")
+    if failures and args.execution_phase == "cpu":
+        raise SystemExit(1)
         
 if __name__ == "__main__":
     main()

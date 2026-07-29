@@ -1149,6 +1149,13 @@ def main() -> None:
             kv_cache_data_type=aic_runtime_config["kv_cache_data_type"],
             kv_cache_data_type_source=aic_runtime_config["kv_cache_data_type_source"],
             module_kv_cache_data_type=aic_runtime_config["module_kv_cache_data_type"],
+            cuda_graph_enabled=aic_runtime_config["cuda_graph_enabled"],
+            cuda_graph_padding_enabled=aic_runtime_config[
+                "cuda_graph_padding_enabled"
+            ],
+            cuda_graph_batch_sizes=aic_runtime_config[
+                "cuda_graph_batch_sizes"
+            ],
             prefill_scale_factor=args.aic_prefill_scale_factor,
             decode_scale_factor=args.aic_decode_scale_factor,
             deepgemm_disabled=os.environ.get("SGLANG_ENABLE_JIT_DEEPGEMM") == "0",

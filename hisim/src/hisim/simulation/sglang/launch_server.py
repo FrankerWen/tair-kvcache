@@ -10,8 +10,9 @@ from hisim.simulation.sim_args import SimulationArgs
 from hisim.utils import get_logger
 
 
-# hook the sglang implementation
-if not torch.cuda.is_available():
+# The simulation launcher must use the mock kernel-load path even when physical
+# GPUs remain visible for TP/EP topology validation.
+if os.getenv("HISIM_SIMULATION_MODE") or not torch.cuda.is_available():
     # CPU Platform
     hisim_hook.install_module_hooks([sgl_kernel_hook.M_SGLangKernelLoadUtilHook])
 hisim_hook.install_class_hooks(

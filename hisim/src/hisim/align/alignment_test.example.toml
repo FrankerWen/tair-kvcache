@@ -1,0 +1,132 @@
+# Complete example for a TP4+EP4 DeepSeek-V3 real-weight, recorded-routing run.
+# Copy this file to COMPARE_ROOT/alignment_test.toml and edit paths as needed.
+#
+# Physical SGLang KV cache stays auto/BF16. AIC_MODULE_KV_CACHE_DTYPE remains
+# FP8 only because the historically BF16-collected WideEP table was keyed FP8.
+
+schema_version = 1
+name = "deepseek-v3-layer20-tp4ep4-h100pcie-recorded-normal-routing"
+
+[suite]
+scenarios = ["a", "b", "b_mixed", "c", "d"]
+methods = ["single_batch", "rps"]
+points = [1, 2, 4, 8, 16, 24, 32]
+chain = "acc-debug"
+execution_order = ["gpu_collection", "cpu_processing"]
+
+[topology]
+gpu_indices = [4, 5, 6, 7]
+
+[validation]
+expected_first_k_dense_replace = 3
+expected_moe_layer_freq = 1
+expected_dense_layers = 3
+expected_moe_layers = 17
+required_aic_files = [
+  "h100_pcie.yaml",
+  "data/h100_pcie/sglang/0.5.9/moe_perf.txt",
+  "data/h100_pcie/sglang/0.5.9/wideep_generation_mla_perf.txt",
+]
+
+[monitor]
+interval_seconds = 600
+required_consecutive_free = 3
+memory_threshold_mib = 1000
+
+[environment]
+PYTHONUNBUFFERED = "1"
+PYTHONDONTWRITEBYTECODE = "1"
+ALIGN_RUNTIME_ROOT = "/workspace/hisim_align/hisim_sglang_align"
+HISIM_ROOT = "/workspace/hisim_align/tair-kvcache_recorded_integration/hisim"
+AIC_ROOT = "/workspace/hisim_align/aiconfigurator_recorded_integration"
+SGLANG_ROOT = "/workspace/hisim_align/sglang"
+PYTHON = "/workspace/hisim_align/hisim_sglang_align/.venv-hisim/bin/python"
+MODEL_SRC = "/workspace/models/DeepSeek-V3"
+MODEL_CACHE_ROOT = "/workspace/hisim_align/hisim_sglang_align/model_cache"
+MODEL_DIR = "/workspace/hisim_align/hisim_sglang_align/model_cache/DeepSeek-V3_layers20_realweights_maxpos163840"
+NUM_LAYERS = "20"
+MAX_POSITION_EMBEDDINGS = "163840"
+TP_SIZE = "4"
+EP_SIZE = "4"
+DP_SIZE = "1"
+LOAD_FORMAT = "auto"
+MAX_TOTAL_TOKENS = "655360"
+MEM_FRACTION_STATIC = "0.8"
+CHUNKED_PREFILL_SIZE = "8192"
+REPLAY_OUTPUT_LENGTH_SOURCE = "requested"
+ACTUAL_SGLANG_WARMUP_REQUESTS = "2"
+ACTUAL_SGLANG_FLUSH_CACHE_AFTER_WARMUP = "1"
+ACTUAL_SGLANG_WARMUP_RID_PREFIX = "actual_warmup"
+ACTUAL_SGLANG_CUDA_TIMING_MODE = "async"
+ACTUAL_SGLANG_TORCH_PROFILE = "1"
+ACTUAL_SGLANG_TORCH_PROFILE_ACTIVITIES = "CPU,GPU"
+ACTUAL_SGLANG_TORCH_PROFILE_PREFIX = "actual_profile"
+ACTUAL_SGLANG_PROFILE_RID_PREFIX = "actual_profile_probe"
+ACTUAL_SGLANG_STREAM = "1"
+HISIM_REPLAY_DURATION_SOURCE = "actual"
+AIC_HISIM_REPLAY = "1"
+AIC_REPLAY_DURATION_SOURCE = "actual"
+AIC_SIM_ACCELERATOR_NAME = "NVIDIA H100 PCIe"
+AIC_DEVICE_NAME = "h100_pcie"
+AIC_DATABASE_MODE = "HYBRID"
+AIC_DATABASE_PATH = "/workspace/hisim_align/aic_systems_h100_pcie_recorded_overlay"
+AIC_WORKLOAD_DISTRIBUTION = "recorded"
+AIC_STRICT_WORKLOAD_DISTRIBUTION = "1"
+AIC_MOE_BACKEND = ""
+AIC_MODULE_KV_CACHE_DTYPE = "FP8"
+AIC_PREFILL_SCALE_FACTOR = "1.0"
+AIC_DECODE_SCALE_FACTOR = "1.0"
+RAW_SGLANG_COLLECT = "1"
+RAW_SGLANG_WARMUP_REQUESTS = "2"
+RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP = "1"
+RAW_SGLANG_STREAM = "1"
+MAPE_USE_RAW = "1"
+ACC_BENCH_COMPARE = "1"
+ACC_REAL_WARMUP_REQUESTS = "2"
+ACC_SIM_WARMUP_REQUESTS = "0"
+ACC_BENCH_FLUSH_CACHE = "0"
+BENCH_REQUEST_ID_PREFIX = "acc_bench"
+BENCH_SEED = "1"
+HISIM_OFFLINE_EVENT_REPLAY = "0"
+HISIM_TRACE_MICRO_EVENTS = "1"
+DISABLE_OVERLAP_SCHEDULE = "0"
+DISABLE_CUDA_GRAPH = "0"
+CUDA_GRAPH_MAX_BS = "64"
+SGLANG_DISABLE_SHARED_EXPERTS_FUSION = "1"
+SGLANG_MOE_A2A_BACKEND = "none"
+SGLANG_MOE_RUNNER_BACKEND = "triton"
+SGLANG_EP_DISPATCH_ALGORITHM = ""
+SGLANG_NUMA_NODES = ""
+SGLANG_ATTENTION_BACKEND = ""
+SGLANG_KV_CACHE_DTYPE = ""
+SGLANG_ENABLE_JIT_DEEPGEMM = "1"
+SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM = "1"
+SGLANG_RANDOM_SEED = "1"
+GSP_ORDER_POLICY = "mixed"
+GSP_RPS_NUM_PROMPTS = "96"
+GSP_RPS_NUM_GROUPS = "8"
+GSP_RPS_ACTIVE_REQUESTS = "64"
+GSP_CONTENT_SEED = "11"
+GSP_ORDER_SEED = "11"
+GSP_ARRIVAL_SEED = "11"
+GSP_SESSION_PREFIX_PREWARM = "0"
+GSP_SESSION_PREFIX_WARMUP_RID_PREFIX = "session_prefix_warmup"
+GSP_SESSION_PREFIX_MIN_MEM_FRACTION_STATIC = "0.91"
+GSP_SINGLE_BATCH_MAX_NUM_GROUPS = "24"
+GSP_SINGLE_BATCH_MIN_INDEPENDENT_PREFIX_RATIO = "0.60"
+GENERATE_TOKEN_BASE = "1000"
+WORKLOAD_TEXT_VALIDATION = "1"
+WORKLOAD_TEXT_VALIDATION_MAX_ATTEMPTS = "8"
+WORKLOAD_TOKEN_BASE_STEP = "1000"
+WORKLOAD_CONTENT_SEED_STEP = "1"
+WORKLOAD_EXPECTED_SHAPE_SHA256 = ""
+WORKLOAD_TEXT_CANDIDATE_CACHE = "1"
+WORKLOAD_TEXT_CANDIDATE_CACHE_DIR = ""
+PORT = "31020"
+RAW_PORT = "31021"
+ACC_BENCH_REAL_PORT = "31020"
+ACC_BENCH_SIM_PORT = "31022"
+SERVER_READY_TIMEOUT = "1800"
+CLIENT_TIMEOUT = "7200"
+SWEEP_POINT_TIMEOUT_SEC = "14400"
+ACC_BENCH_POINT_TIMEOUT_SEC = "14400"

@@ -151,11 +151,11 @@ bash run_align_pipeline.sh
 - `compare_semantic_two_axis/combined_trace.json`：最新两轴可视化 trace
 - `compare_semantic_two_axis/resource_timeline.jsonl`：actual/HiSim allocator 水位 timeline
 
-raw SGLang 基准默认先发送 `RAW_SGLANG_WARMUP_REQUESTS=1` 个不参与 compare 的 warmup
+raw SGLang 基准默认先发送 `RAW_SGLANG_WARMUP_REQUESTS=2` 个不参与 compare 的 warmup
 请求，然后在正式采集前调用 `/flush_cache` 清理 radix/prefix cache；可用
 `RAW_SGLANG_FLUSH_CACHE_AFTER_WARMUP=0` 关闭 flush。
 
-actual SGLang trace 默认同样先发送 `ACTUAL_SGLANG_WARMUP_REQUESTS=1` 个 warmup
+actual SGLang trace 默认同样先发送 `ACTUAL_SGLANG_WARMUP_REQUESTS=2` 个 warmup
 请求并在正式采集前 `/flush_cache`。warmup rid 默认以 `actual_warmup` 开头，trace
 sink 会通过 `SGLANG_HISIM_TRACE_IGNORE_RID_PREFIXES` 将这些 request/batch 事件排除出
 actual 对齐 trace。
