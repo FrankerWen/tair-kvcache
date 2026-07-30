@@ -19,6 +19,7 @@ def _base_env() -> dict:
         "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM": "1",
         "SGLANG_EP_DISPATCH_ALGORITHM": "",
         "SGLANG_DISABLE_SHARED_EXPERTS_FUSION": "1",
+        "SGLANG_ENABLE_FLASHINFER_ALLREDUCE_FUSION": "0",
         "SGLANG_ATTENTION_BACKEND": "",
         "SGLANG_KV_CACHE_DTYPE": "",
         "ACTUAL_SGLANG_TORCH_PROFILE": "1",
@@ -48,6 +49,7 @@ def _write_actual_contract(
         "sglang_batch_invariant_ops_enable_mm_deepgemm": "1",
         "sglang_ep_dispatch_algorithm": "",
         "sglang_disable_shared_experts_fusion": True,
+        "sglang_enable_flashinfer_allreduce_fusion": False,
         "actual_torch_profile_enabled": profile_enabled,
         "actual_torch_profile_activities": "CPU,GPU",
     }

@@ -10,7 +10,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from aic_database_fingerprint import aic_database_sha256
+from aic_database_fingerprint import aic_database_sha256, aic_source_sha256
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -499,17 +499,7 @@ def write_sim_config(
     aic_runtime_config: dict[str, object],
     canonical_workload: dict[str, str] | None = None,
 ) -> Path:
-    predictor_config = {
-        "name": "aiconfigurator",
-        "device_name": args.aic_device_name,
-        "model_path": args.model_path,
-        "database_mode": args.aic_database_mode,
-        "prefill_scale_factor": args.aic_prefill_scale_factor,
-        "decode_scale_factor": args.aic_decode_scale_factor,
-        "workload_distribution": args.aic_workload_distribution,
-        "strict_workload_distribution": args.aic_strict_workload_distribution,
-        "ignore_oom_sign": True,
-        "module_kv_cache_data_type": aic_runtime_config["module_kv_cache_data_type"],
+    workload_config = {
         "workload_path": (
             canonical_workload["path"] if canonical_workload is not None else None
         ),
@@ -517,10 +507,36 @@ def write_sim_config(
             canonical_workload["sha256"] if canonical_workload is not None else None
         ),
     }
-    if args.aic_database_path:
-        predictor_config["database_path"] = args.aic_database_path
-    if args.aic_moe_backend:
-        predictor_config["moe_backend"] = args.aic_moe_backend
+    if args.predictor_source == "aiconfigurator":
+        predictor_config = {
+            "name": "aiconfigurator",
+            "device_name": args.aic_device_name,
+            "model_path": args.model_path,
+            "database_mode": args.aic_database_mode,
+            "prefill_scale_factor": args.aic_prefill_scale_factor,
+            "decode_scale_factor": args.aic_decode_scale_factor,
+            "workload_distribution": args.aic_workload_distribution,
+            "strict_workload_distribution": args.aic_strict_workload_distribution,
+            "aiconfigurator_source_sha256": aic_source_sha256(
+                os.environ.get("AIC_ROOT")
+            ),
+            "ignore_oom_sign": True,
+            "module_kv_cache_data_type": aic_runtime_config[
+                "module_kv_cache_data_type"
+            ],
+            **workload_config,
+        }
+        if args.aic_database_path:
+            predictor_config["database_path"] = args.aic_database_path
+        if args.aic_moe_backend:
+            predictor_config["moe_backend"] = args.aic_moe_backend
+    else:
+        predictor_config = {
+            "name": "trace_replay",
+            "duration_source": args.replay_duration_source,
+            "model_path": args.model_path,
+            **workload_config,
+        }
     config = {
         "platform": {
             "accelerator": {"name": args.sim_accelerator_name},
@@ -967,12 +983,22 @@ class JsonlReplayDataset:
         return iter(self.requests)
 
 
+def reset_append_only_replay_outputs(out_dir: Path) -> None:
+    """Start each replay with one self-contained event/debug stream."""
+    for name in (
+        "events.jsonl",
+        "engine_init_debug.jsonl",
+    ):
+        (out_dir / name).unlink(missing_ok=True)
+
+
 def main() -> None:
     ensure_runtime_cache_env()
     args = parse_args()
     ensure_paths(args)
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    reset_append_only_replay_outputs(out_dir)
 
     os.environ["HISIM_OUTPUT_DIR"] = str(out_dir)
     os.environ["HISIM_SIMULATION_MODE"] = "OFFLINE"
@@ -1148,6 +1174,9 @@ def main() -> None:
                 device_name=args.aic_device_name,
                 backend="sglang",
                 backend_version=args.backend_version,
+            ),
+            aiconfigurator_source_sha256=aic_source_sha256(
+                os.environ.get("AIC_ROOT")
             ),
             workload_distribution=args.aic_workload_distribution,
             strict_workload_distribution=args.aic_strict_workload_distribution,

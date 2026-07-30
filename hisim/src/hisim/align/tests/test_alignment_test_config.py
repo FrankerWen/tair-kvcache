@@ -7,8 +7,10 @@ from alignment_test_config import (
     CONFIG_FILENAME,
     ConfigError,
     DEFAULT_ENVIRONMENT,
+    config_from_environment,
     load_config,
     prepare_compare_root,
+    validate_config,
 )
 from configured_sweep_runner import ConfiguredRunner, RunError
 import run_sweeps as sweeps
@@ -30,6 +32,7 @@ def test_complete_example_covers_every_supported_environment_key():
     assert config["environment"]["ACC_REAL_WARMUP_REQUESTS"] == "2"
     assert config["validation"]["expected_dense_layers"] == 3
     assert config["validation"]["expected_moe_layers"] == 17
+    assert config["validation"]["mape_threshold_percent"] == 5.0
 
     runner_owned_stage_controls = {
         "SKIP_COLLECT",
@@ -205,9 +208,173 @@ def test_resume_gpu_environment_delegates_to_point_validation(
     monkeypatch.setenv("SKIP_RAW_SGLANG_COLLECT", "0")
     resolved, _ = prepare_compare_root(tmp_path / "compare")
 
-    env = ConfiguredRunner(resolved, "resume").gpu_env()
+    env = ConfiguredRunner(resolved, "resume").gpu_env(
+        reuse_existing=True
+    )
 
     assert "SKIP_COLLECT" not in env
     assert "SKIP_RAW_SGLANG_COLLECT" not in env
     assert env["FORCE_RECOLLECT"] == "0"
     assert env["FORCE_RAW_LEAD"] == "0"
+
+
+def test_selected_point_gpu_environment_delegates_to_artifact_validation(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setenv("SKIP_COLLECT", "0")
+    monkeypatch.setenv("SKIP_RAW_SGLANG_COLLECT", "0")
+    resolved, _ = prepare_compare_root(tmp_path / "compare")
+
+    env = ConfiguredRunner(resolved, "single_batch").gpu_env(
+        reuse_existing=True
+    )
+
+    assert "SKIP_COLLECT" not in env
+    assert "SKIP_RAW_SGLANG_COLLECT" not in env
+
+
+def test_forced_cpu_refresh_never_recollects_gpu_artifacts(
+    tmp_path,
+):
+    resolved, _ = prepare_compare_root(tmp_path / "compare")
+    runner = ConfiguredRunner(resolved, "pointwise")
+
+    env = runner.cpu_env(force_acc=False, force_replay=True)
+
+    assert env["SKIP_COLLECT"] == "1"
+    assert env["SKIP_RAW_SGLANG_COLLECT"] == "1"
+    assert env["ACC_BENCH_REUSE_RAW"] == "1"
+    assert env["FORCE_RECOLLECT"] == "0"
+    assert env["SKIP_REPLAY"] == "0"
+    assert env["SKIP_AIC_REPLAY"] == "0"
+    assert env["SKIP_COMPARE"] == "0"
+    assert env["SKIP_AIC_COMPARE"] == "0"
+
+
+def test_pointwise_execution_order_is_supported():
+    config = config_from_environment(
+        {
+            "ALIGN_TEST_EXECUTION_ORDER": "pointwise",
+            "ALIGN_MAPE_THRESHOLD_PERCENT": "4.5",
+        }
+    )
+
+    validated = validate_config(config)
+
+    assert validated["suite"]["execution_order"] == ["pointwise"]
+    assert validated["validation"]["mape_threshold_percent"] == 4.5
+
+
+def test_unknown_execution_order_is_rejected():
+    config = config_from_environment(
+        {"ALIGN_TEST_EXECUTION_ORDER": "cpu_processing,gpu_collection"}
+    )
+
+    with pytest.raises(ConfigError, match="execution_order"):
+        validate_config(config)
+
+
+def test_pointwise_compare_semantic_integrity_failure_retries_cpu():
+    gate = {
+        "integrity": {
+            "issues": [
+                "compare_semantic_two_axis:semantic_mismatch_count=6",
+                "compare_aic:strict_mismatch_count=1",
+            ]
+        }
+    }
+
+    assert ConfiguredRunner._gate_integrity_is_cpu_retryable(gate) is True
+
+
+def test_pointwise_physical_integrity_failure_does_not_retry_cpu():
+    gate = {
+        "integrity": {
+            "issues": [
+                "compare_semantic_two_axis:semantic_mismatch_count=6",
+                "actual_request_count:request_count=0:expected=1",
+            ]
+        }
+    }
+
+    assert ConfiguredRunner._gate_integrity_is_cpu_retryable(gate) is False
+
+
+def test_gpu_complete_cpu_missing_is_pending_cpu_processing(
+    tmp_path,
+    monkeypatch,
+):
+    resolved, _ = prepare_compare_root(tmp_path / "compare")
+    runner = ConfiguredRunner(resolved, "pointwise")
+    point_name = "sweep_a_single_batch_point_1"
+    (runner.root / "gpu_phase_validation.json").write_text(
+        json.dumps({"points": {point_name: {"ok": True}}}),
+        encoding="utf-8",
+    )
+    (runner.root / "full_validation.json").write_text(
+        json.dumps(
+            {
+                "points": {
+                    point_name: {
+                        "ok": False,
+                        "issues": [
+                            f"{point_name}: "
+                            "missing_or_empty=hisim_aic/events.jsonl",
+                            f"{point_name}: aic_replay_not_reusable",
+                        ],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(runner, "validate_phase", lambda *args, **kwargs: False)
+
+    progress = runner._initialize_pointwise_progress()
+
+    assert progress["single_batch/a/1"]["status"] == "pending_cpu_processing"
+    assert progress["single_batch/a/1"]["gpu_artifacts_ok"] is True
+    assert progress["single_batch/a/1"]["complete_artifacts_ok"] is False
+    assert (
+        progress["single_batch/a/1"]["cpu_processing_reason"]
+        == "cpu_artifacts_missing"
+    )
+    assert progress["single_batch/a/1"]["cpu_validation_issues"] == [
+        f"{point_name}: missing_or_empty=hisim_aic/events.jsonl",
+        f"{point_name}: aic_replay_not_reusable",
+    ]
+
+
+def test_gpu_complete_cpu_stale_is_pending_cpu_processing(
+    tmp_path,
+    monkeypatch,
+):
+    resolved, _ = prepare_compare_root(tmp_path / "compare")
+    runner = ConfiguredRunner(resolved, "pointwise")
+    point_name = "sweep_a_single_batch_point_1"
+    (runner.root / "gpu_phase_validation.json").write_text(
+        json.dumps({"points": {point_name: {"ok": True}}}),
+        encoding="utf-8",
+    )
+    (runner.root / "full_validation.json").write_text(
+        json.dumps(
+            {
+                "points": {
+                    point_name: {
+                        "ok": False,
+                        "issues": [f"{point_name}: aic_config_stale"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(runner, "validate_phase", lambda *args, **kwargs: False)
+
+    progress = runner._initialize_pointwise_progress()
+
+    assert (
+        progress["single_batch/a/1"]["cpu_processing_reason"]
+        == "cpu_artifacts_stale_or_nonreusable"
+    )

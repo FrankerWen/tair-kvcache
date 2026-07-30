@@ -350,6 +350,28 @@ def _sum_by_family(latency_dict: dict[str, float]) -> dict[str, float]:
     return families
 
 
+def _sum_by_family_with_components(
+    latency_dict: dict[str, float],
+    component_latency_dict: dict[str, dict[str, float]],
+) -> dict[str, float]:
+    """Preserve explicit component boundaries while conserving op latency."""
+    families: dict[str, float] = {}
+    for op_name, latency_ms in latency_dict.items():
+        op_latency_ms = float(latency_ms)
+        components = component_latency_dict.get(op_name)
+        component_total_ms = 0.0
+        if isinstance(components, dict):
+            for family, component_latency_ms in components.items():
+                value = float(component_latency_ms)
+                component_total_ms += value
+                families[str(family)] = families.get(str(family), 0.0) + value
+        residual_ms = op_latency_ms - component_total_ms
+        if not isinstance(components, dict) or abs(residual_ms) > 1e-9:
+            family = _aic_op_family(op_name)
+            families[family] = families.get(family, 0.0) + residual_ms
+    return families
+
+
 def _parse_decode_bs_range_from_xgb_model_path(
     xgb_decode_model_path: str,
 ) -> tuple[int, int]:
@@ -641,6 +663,47 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
         gen_attn_scale: float | None = None,
         xgb_metadata: dict | None = None,
     ) -> None:
+        component_getter_name = (
+            "get_generation_component_latency_dict"
+            if static_mode == "static_gen"
+            else "get_context_component_latency_dict"
+        )
+        component_getter = getattr(summary, component_getter_name, None)
+        summary_component_latency_ms = (
+            component_getter() if callable(component_getter) else {}
+        )
+        op_component_latency_ms = {
+            str(op_name): {
+                str(component): float(component_latency_ms)
+                for component, component_latency_ms in components.items()
+            }
+            for op_name, components in (
+                summary_component_latency_ms.items()
+                if isinstance(summary_component_latency_ms, dict)
+                else ()
+            )
+            if isinstance(components, dict) and components
+        }
+        # Backward compatibility for an AIC version that retained component
+        # metadata directly on latency values instead of InferenceSummary.
+        legacy_component_latency_ms = {
+            str(op_name): {
+                str(component): float(component_latency_ms)
+                for component, component_latency_ms in components.items()
+            }
+            for op_name, latency_ms in latency_dict.items()
+            if isinstance(
+                components := getattr(
+                    latency_ms,
+                    "component_latency_ms",
+                    None,
+                ),
+                dict,
+            )
+            and components
+        }
+        for op_name, components in legacy_component_latency_ms.items():
+            op_component_latency_ms.setdefault(op_name, components)
         op_latency_ms = {
             str(op_name): float(latency_ms)
             for op_name, latency_ms in latency_dict.items()
@@ -657,6 +720,13 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
             op_name: latency_ms * scale_factor
             for op_name, latency_ms in op_latency_ms.items()
         }
+        scaled_op_component_latency_ms = {
+            op_name: {
+                component: latency_ms * scale_factor
+                for component, latency_ms in components.items()
+            }
+            for op_name, components in op_component_latency_ms.items()
+        }
         unscaled_total_ms = float(sum(op_latency_ms.values()))
         scaled_total_ms = float(sum(scaled_op_latency_ms.values()))
         oom = bool(summary.check_oom())
@@ -664,7 +734,7 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
             -scaled_total_ms if oom and not self.ignore_oom_sign else scaled_total_ms
         )
         self._last_breakdown = {
-            "schema": "hisim_aic_op_breakdown.v1",
+            "schema": "hisim_aic_op_breakdown.v2",
             "phase": "DECODE" if batch.is_decode() else "EXTEND",
             "static_mode": static_mode,
             "mode": "DECODE" if batch.is_decode() else "EXTEND",
@@ -692,10 +762,20 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
                 "ignore_oom_sign": bool(self.ignore_oom_sign),
             },
             "op_latency_ms": op_latency_ms,
+            "op_component_latency_ms": op_component_latency_ms,
             "op_source": source,
-            "family_latency_ms": _sum_by_family(op_latency_ms),
+            "family_latency_ms": _sum_by_family_with_components(
+                op_latency_ms,
+                op_component_latency_ms,
+            ),
             "scaled_op_latency_ms": scaled_op_latency_ms,
-            "scaled_family_latency_ms": _sum_by_family(scaled_op_latency_ms),
+            "scaled_op_component_latency_ms": (
+                scaled_op_component_latency_ms
+            ),
+            "scaled_family_latency_ms": _sum_by_family_with_components(
+                scaled_op_latency_ms,
+                scaled_op_component_latency_ms,
+            ),
             "unscaled_total_ms": unscaled_total_ms,
             "scale_factor": scale_factor,
             "scaled_total_ms": scaled_total_ms,

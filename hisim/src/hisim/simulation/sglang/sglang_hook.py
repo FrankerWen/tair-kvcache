@@ -20,6 +20,7 @@ from hisim.hook.utils import get_obj_from_args
 from hisim.utils.json import CustomJsonEncoder
 from hisim.simulation.manager import StateManager, ConfigManager, Envs
 from hisim.time_predictor import (
+    decode_past_kv_lengths,
     InferTimePredictor,
     FakeRequest,
     ScheduleBatch as HisimScheduleBatch,
@@ -1091,15 +1092,19 @@ class C_SchedulerHook(BaseHook):
                         )
                 elif batch.forward_mode.is_decode():
                     mode = "DECODE"
-                    for req in batch.reqs:
+                    decode_past_lengths = decode_past_kv_lengths(
+                        batch, list(batch.reqs)
+                    )
+                    for req, past_kv_length in zip(
+                        batch.reqs, decode_past_lengths
+                    ):
                         shared_prefix_length, shared_prefix_id = (
                             _request_shared_prefix_metadata(req)
                         )
                         hisim_batch.reqs.append(
                             FakeRequest(
                                 input_length=1,
-                                past_kv_length=len(req.prefix_indices)
-                                + len(req.output_ids),
+                                past_kv_length=past_kv_length,
                                 shared_prefix_length=shared_prefix_length,
                                 shared_prefix_id=shared_prefix_id,
                             )

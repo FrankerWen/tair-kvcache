@@ -12,9 +12,13 @@ from typing import Any
 from alignment_test_config import (
     ConfigError,
     ResolvedConfig,
+    VALID_METHODS,
+    VALID_SCENARIOS,
     apply_environment,
     prepare_compare_root,
 )
+from hisim_sglang_compare import event_log
+from hisim_sglang_compare.trace_replay_predictor import actual_forward_batches
 
 
 FINAL_REPORTS = (
@@ -51,6 +55,95 @@ def require_json(
     except Exception as exc:
         issues.append(
             f"{point_root.name}: invalid_json={relative_path}: {exc}"
+        )
+
+
+def replay_decode_shape_mismatches(
+    actual_batches: list[dict[str, Any]],
+    replay_batches: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Find replay decode rows that predate physical KV-shape normalization.
+
+    Existing GPU artifacts remain reusable when an old trace recorded stale
+    request-object KV lengths: ``actual_forward_batches`` derives the
+    authoritative pre-token KV length from ``seq_lens_cpu``.  A CPU replay
+    generated before that normalization must not be accepted as current,
+    though, because it may have queried AIC at sequence length 1 instead of
+    the physical prompt length.
+    """
+
+    actual_by_index = {
+        int(row.get("batch_index", -1)): row
+        for row in actual_batches
+        if str(row.get("mode") or "").upper() == "DECODE"
+        and row.get("batch_index") is not None
+    }
+    replay_by_index = {
+        int(row.get("batch_index", -1)): row
+        for row in replay_batches
+        if str(row.get("mode") or "").upper() == "DECODE"
+        and row.get("batch_index") is not None
+    }
+    mismatches = []
+    for batch_index, actual in actual_by_index.items():
+        replay = replay_by_index.get(batch_index)
+        if replay is None:
+            continue
+        expected = actual.get("request_info") or []
+        observed = replay.get("request_info") or replay.get("requests") or []
+        if observed == expected:
+            continue
+        mismatches.append(
+            {
+                "batch_index": batch_index,
+                "expected": expected,
+                "observed": observed,
+            }
+        )
+    return mismatches
+
+
+def validate_replay_decode_shapes(
+    issues: list[str],
+    point_root: Path,
+) -> None:
+    actual_path = point_root / "actual/events.jsonl"
+    if not actual_path.is_file() or actual_path.stat().st_size == 0:
+        return
+    try:
+        actual_batches = actual_forward_batches(
+            event_log.load_jsonl(actual_path)
+        )
+    except Exception as exc:
+        issues.append(
+            f"{point_root.name}: actual_decode_shape_check_failed: {exc}"
+        )
+        return
+
+    for replay_name in ("hisim_real", "hisim_aic"):
+        replay_path = point_root / replay_name / "iteration.jsonl"
+        if not replay_path.is_file() or replay_path.stat().st_size == 0:
+            continue
+        try:
+            replay_batches = event_log.load_jsonl(replay_path)
+        except Exception as exc:
+            issues.append(
+                f"{point_root.name}: {replay_name}_decode_shape_check_failed: "
+                f"{exc}"
+            )
+            continue
+        mismatches = replay_decode_shape_mismatches(
+            actual_batches,
+            replay_batches,
+        )
+        if not mismatches:
+            continue
+        first = mismatches[0]
+        issues.append(
+            f"{point_root.name}: {replay_name}_decode_request_info_stale: "
+            f"mismatch_count={len(mismatches)}: "
+            f"first_batch_index={first['batch_index']}: "
+            f"expected={first['expected']}: observed={first['observed']}"
         )
 
 
@@ -144,26 +237,47 @@ def validate(
     sweeps: Any,
     resolved: ResolvedConfig,
     phase: str,
+    *,
+    methods: tuple[str, ...] | None = None,
+    scenarios: tuple[str, ...] | None = None,
+    points: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     run_root = resolved.compare_root
-    scenarios = tuple(resolved.suite["scenarios"])
-    methods = tuple(resolved.suite["methods"])
-    points = tuple(resolved.suite["points"])
+    selected_scenarios = (
+        tuple(resolved.suite["scenarios"])
+        if scenarios is None
+        else scenarios
+    )
+    selected_methods = (
+        tuple(resolved.suite["methods"])
+        if methods is None
+        else methods
+    )
+    selected_points = (
+        tuple(resolved.suite["points"])
+        if points is None
+        else points
+    )
+    scoped = methods is not None or scenarios is not None or points is not None
     issues: list[str] = []
     point_results: dict[str, dict[str, Any]] = {}
     mape_use_raw = resolved.environment.get("MAPE_USE_RAW", "1") == "1"
 
-    for method in methods:
-        for scenario in scenarios:
-            if phase == "complete" and not sweeps.check_scenario_method_results(
+    for method in selected_methods:
+        for scenario in selected_scenarios:
+            if (
+                phase == "complete"
+                and not scoped
+                and not sweeps.check_scenario_method_results(
                 method,
                 scenario,
-                points,
+                selected_points,
                 mape_use_raw=mape_use_raw,
+                )
             ):
                 issues.append(f"sweep_{scenario}_{method}: block_check_failed")
 
-            for point in points:
+            for point in selected_points:
                 point_root = (
                     run_root / f"sweep_{scenario}_{method}_point_{point}"
                 )
@@ -218,6 +332,7 @@ def validate(
                         issues.append(
                             f"{point_root.name}: aic_config_stale"
                         )
+                    validate_replay_decode_shapes(issues, point_root)
 
                     if method == "rps":
                         require_json(
@@ -255,12 +370,14 @@ def validate(
                                         "acc_bench_does_not_match_raw_lead"
                                     )
 
+                point_issues = issues[before:]
                 point_results[point_root.name] = {
-                    "ok": len(issues) == before,
-                    "issue_count": len(issues) - before,
+                    "ok": not point_issues,
+                    "issue_count": len(point_issues),
+                    "issues": point_issues,
                 }
 
-    if phase == "complete":
+    if phase == "complete" and not scoped:
         for relative_path in FINAL_REPORTS:
             path = run_root / relative_path
             if not path.is_file() or path.stat().st_size == 0:
@@ -268,10 +385,20 @@ def validate(
                     f"run_root: missing_or_empty={relative_path}"
                 )
 
-    expected_count = len(methods) * len(scenarios) * len(points)
+    expected_count = (
+        len(selected_methods)
+        * len(selected_scenarios)
+        * len(selected_points)
+    )
     return {
         "schema": "hisim_configured_sweep_validation.v1",
         "phase": phase,
+        "scope": {
+            "methods": list(selected_methods),
+            "scenarios": list(selected_scenarios),
+            "points": list(selected_points),
+            "scoped": scoped,
+        },
         "run_root": str(run_root),
         "config_sha256": resolved.config_sha256,
         "expected_point_count": expected_count,
@@ -294,11 +421,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--output", type=Path)
     parser.add_argument("--quiet", action="store_true")
+    parser.add_argument("--method", choices=VALID_METHODS)
+    parser.add_argument("--scenario", choices=VALID_SCENARIOS)
+    parser.add_argument("--point", type=int)
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    scope_values = (args.method, args.scenario, args.point)
+    if any(value is not None for value in scope_values) and not all(
+        value is not None for value in scope_values
+    ):
+        print(
+            "[validate] --method, --scenario, and --point must be provided "
+            "together",
+            file=sys.stderr,
+        )
+        return 2
     try:
         resolved, _ = prepare_compare_root(args.compare_root)
     except ConfigError as exc:
@@ -310,14 +450,50 @@ def main(argv: list[str] | None = None) -> int:
     # run_sweeps captures them at module import time.
     from hisim.align import run_sweeps as sweeps
 
-    result = validate(sweeps, resolved, args.phase)
+    if args.method is not None:
+        if args.method not in resolved.suite["methods"]:
+            print(
+                f"[validate] method is not enabled: {args.method}",
+                file=sys.stderr,
+            )
+            return 2
+        if args.scenario not in resolved.suite["scenarios"]:
+            print(
+                f"[validate] scenario is not enabled: {args.scenario}",
+                file=sys.stderr,
+            )
+            return 2
+        if args.point not in resolved.suite["points"]:
+            print(
+                f"[validate] point is not enabled: {args.point}",
+                file=sys.stderr,
+            )
+            return 2
+    result = validate(
+        sweeps,
+        resolved,
+        args.phase,
+        methods=(args.method,) if args.method is not None else None,
+        scenarios=(args.scenario,) if args.scenario is not None else None,
+        points=(args.point,) if args.point is not None else None,
+    )
     output = args.output
     if output is None:
-        output = resolved.compare_root / (
-            "gpu_phase_validation.json"
-            if args.phase == "gpu"
-            else "full_validation.json"
-        )
+        if args.method is not None:
+            point_root = (
+                resolved.compare_root
+                / (
+                    f"sweep_{args.scenario}_{args.method}_point_"
+                    f"{args.point}"
+                )
+            )
+            output = point_root / f"pointwise_{args.phase}_validation.json"
+        else:
+            output = resolved.compare_root / (
+                "gpu_phase_validation.json"
+                if args.phase == "gpu"
+                else "full_validation.json"
+            )
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(
         json.dumps(result, indent=2, sort_keys=True) + "\n",

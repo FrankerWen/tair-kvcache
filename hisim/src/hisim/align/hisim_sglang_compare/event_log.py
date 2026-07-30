@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from hisim_sglang_compare import SCHEMA_VERSION
+from hisim.time_predictor.base import normalize_decode_request_info
 
 
 _LOCK = threading.RLock()
@@ -209,11 +210,20 @@ def batch_summary(batch: Any) -> dict[str, Any]:
     requests = [request_summary(req, mode) for req in reqs]
     request_info = [[r["input_length"], r["past_kv_length"]] for r in requests]
     seq_lens_cpu = getattr(batch, "seq_lens_cpu", None)
+    request_info_source = "request_object"
+    if "DECODE" in mode.upper() and seq_lens_cpu is not None:
+        normalized = normalize_decode_request_info(request_info, seq_lens_cpu)
+        if normalized != request_info:
+            request_info_source = "seq_lens_cpu_minus_current_decode_token"
+            request_info = normalized
+            for request, (_, past_kv_length) in zip(requests, request_info):
+                request["past_kv_length"] = past_kv_length
     return {
         "mode": mode,
         "batch_size": len(reqs),
         "requests": requests,
         "request_info": request_info,
+        "request_info_source": request_info_source,
         "extend_num_tokens": getattr(batch, "extend_num_tokens", None),
         "seq_lens_cpu": _json_default(seq_lens_cpu) if seq_lens_cpu is not None else None,
     }

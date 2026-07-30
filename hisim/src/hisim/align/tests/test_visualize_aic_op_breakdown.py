@@ -3,6 +3,7 @@ import json
 import pytest
 
 from hisim.align.visualize_aic_op_breakdown import (
+    aggregate_aic,
     aggregate_rank_collective_skew,
     aggregate_sglang,
     aic_aligned_sglang_family_ms,
@@ -29,6 +30,31 @@ def event(
         "dur_us": dur_us,
         "mid_us": ts_us + dur_us / 2.0,
     }
+
+
+def test_aic_unfused_allreduce_norm_components_keep_family_boundary():
+    aggregated = aggregate_aic(
+        [
+            {
+                "mode": "EXTEND",
+                "scaled_op_latency_ms": {
+                    "context_allreduce_residual_rmsnorm_1": 9.0,
+                },
+                "scaled_op_component_latency_ms": {
+                    "context_allreduce_residual_rmsnorm_1": {
+                        "Communication/reduce": 5.0,
+                        "Norm": 4.0,
+                    }
+                },
+            }
+        ]
+    )
+
+    assert aggregated["stages"]["prefill_sum"]["family_ms"] == {
+        "Communication/reduce": 5.0,
+        "Norm": 4.0,
+    }
+    assert aggregated["stages"]["prefill_sum"]["total_ms"] == 9.0
 
 
 def test_decode_fake_routing_is_grouped_with_moe_collector_boundary():

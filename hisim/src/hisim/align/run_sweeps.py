@@ -11,7 +11,7 @@ import socket
 from pathlib import Path
 import matplotlib.pyplot as plt
 
-from aic_database_fingerprint import aic_database_sha256
+from aic_database_fingerprint import aic_database_sha256, aic_source_sha256
 
 # Define paths
 SCRIPT_DIR = Path(__file__).parent.resolve()
@@ -2269,6 +2269,18 @@ def is_aic_config_stale(run_root: Path, env: dict) -> bool:
             f"[sweeps] AIC replay config invalidated for {run_root.name}: "
             "performance database content changed "
             f"({past_database_sha256!r} -> {current_database_sha256!r})"
+        )
+        return True
+
+    current_source_sha256 = aic_source_sha256(
+        str(env.get("AIC_ROOT", "") or "") or None
+    )
+    past_source_sha256 = config.get("aiconfigurator_source_sha256")
+    if current_source_sha256 and past_source_sha256 != current_source_sha256:
+        print(
+            f"[sweeps] AIC replay config invalidated for {run_root.name}: "
+            "Aiconfigurator implementation changed "
+            f"({past_source_sha256!r} -> {current_source_sha256!r})"
         )
         return True
 

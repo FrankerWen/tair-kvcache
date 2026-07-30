@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -23,6 +24,10 @@ CONTRACT_ENV_FILENAME = "run_contract.env"
 CONTRACT_DOC_FILENAME = "RUN_CONTRACT.md"
 VALID_SCENARIOS = ("a", "b", "b_mixed", "c", "d")
 VALID_METHODS = ("single_batch", "rps")
+VALID_EXECUTION_ORDERS = (
+    ("gpu_collection", "cpu_processing"),
+    ("pointwise",),
+)
 ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 RESERVED_ENV_KEYS = {
     "COMPARE_ROOT",
@@ -109,6 +114,7 @@ DEFAULT_ENVIRONMENT: dict[str, str] = {
     "DISABLE_CUDA_GRAPH": "0",
     "CUDA_GRAPH_MAX_BS": "64",
     "SGLANG_DISABLE_SHARED_EXPERTS_FUSION": "1",
+    "SGLANG_ENABLE_FLASHINFER_ALLREDUCE_FUSION": "0",
     "SGLANG_MOE_A2A_BACKEND": "none",
     "SGLANG_MOE_RUNNER_BACKEND": "auto",
     "SGLANG_EP_DISPATCH_ALGORITHM": "fake",
@@ -221,6 +227,10 @@ def config_from_environment(
         "ALIGN_TEST_METHODS",
         ",".join(VALID_METHODS),
     )
+    execution_order_value = source.get(
+        "ALIGN_TEST_EXECUTION_ORDER",
+        "gpu_collection,cpu_processing",
+    )
 
     required_files = [
         item
@@ -243,7 +253,11 @@ def config_from_environment(
             ],
             "points": _parse_gpu_indices(points_value),
             "chain": source.get("SWEEP_CHAIN", "acc-debug"),
-            "execution_order": ["gpu_collection", "cpu_processing"],
+            "execution_order": [
+                item.strip()
+                for item in execution_order_value.split(",")
+                if item.strip()
+            ],
         },
         "topology": {
             "gpu_indices": _parse_gpu_indices(visible),
@@ -260,6 +274,9 @@ def config_from_environment(
             ),
             "expected_moe_layers": int(
                 source.get("EXPECTED_MOE_LAYERS", "-1")
+            ),
+            "mape_threshold_percent": float(
+                source.get("ALIGN_MAPE_THRESHOLD_PERCENT", "5.0")
             ),
             "required_aic_files": required_files,
         },
@@ -285,6 +302,10 @@ def _toml_value(value: Any) -> str:
         return "true" if value else "false"
     if isinstance(value, int):
         return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise TypeError(f"unsupported non-finite TOML float: {value!r}")
+        return repr(value)
     if isinstance(value, list):
         return "[" + ", ".join(_toml_value(item) for item in value) + "]"
     raise TypeError(f"unsupported TOML value: {value!r}")
@@ -401,13 +422,14 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         raise ConfigError("suite.points must contain unique positive integers")
     if suite.get("chain") not in {"acc", "acc-debug"}:
         raise ConfigError("suite.chain must be 'acc' or 'acc-debug'")
-    if suite.get("execution_order") != [
-        "gpu_collection",
-        "cpu_processing",
-    ]:
+    execution_order = suite.get("execution_order")
+    if (
+        not isinstance(execution_order, list)
+        or tuple(execution_order) not in VALID_EXECUTION_ORDERS
+    ):
         raise ConfigError(
-            "suite.execution_order must be "
-            "['gpu_collection', 'cpu_processing']"
+            "suite.execution_order must be either "
+            "['gpu_collection', 'cpu_processing'] or ['pointwise']"
         )
 
     gpu_indices = _require_int_list(config["topology"], "gpu_indices")
@@ -433,6 +455,16 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     ):
         raise ConfigError(
             "validation.required_aic_files must be a string array"
+        )
+    mape_threshold = validation.get("mape_threshold_percent", 5.0)
+    if (
+        isinstance(mape_threshold, bool)
+        or not isinstance(mape_threshold, (int, float))
+        or not math.isfinite(float(mape_threshold))
+        or float(mape_threshold) <= 0
+    ):
+        raise ConfigError(
+            "validation.mape_threshold_percent must be a positive finite number"
         )
 
     monitor = config["monitor"]
@@ -603,6 +635,20 @@ def _write_generated_files(resolved: ResolvedConfig) -> None:
     )
     suite = resolved.suite
     commands = SCRIPT_DIR / "run_configured_sweep.sh"
+    if suite["execution_order"] == ["pointwise"]:
+        execution_description = (
+            "pointwise GPU collection -> CPU replay/simulation/ACC -> "
+            "integrity/MAPE gate"
+        )
+        mode_command = f"{commands} --compare-root {root} pointwise"
+    else:
+        execution_description = (
+            "GPU collection, then CPU replay/simulation/compare"
+        )
+        mode_command = f"{commands} --compare-root {root} full"
+    threshold = float(
+        resolved.validation.get("mape_threshold_percent", 5.0)
+    )
     doc = f"""# Alignment run contract
 
 This file is generated from `{resolved.config_path.name}`. Edit the TOML file,
@@ -616,12 +662,13 @@ not this snapshot.
 - Points: `{",".join(str(point) for point in suite["points"])}`
 - Chain: `{suite["chain"]}`
 - GPU indices: `{",".join(str(index) for index in resolved.topology["gpu_indices"])}`
-- Execution order: GPU collection, then CPU replay/simulation/compare
+- Execution order: {execution_description}
+- Pointwise MAPE threshold: `{threshold:g}%`
 
 Commands:
 
 ```bash
-{commands} --compare-root {root} full
+{mode_command}
 {commands} --compare-root {root} resume
 {commands} --compare-root {root} report-only
 ```

@@ -1,6 +1,8 @@
 from hisim.time_predictor.base import (
+    decode_past_kv_lengths,
     InferTimePredictor,
     FakeRequest,
+    normalize_decode_request_info,
     ScheduleBatch,
 )
 try:
@@ -23,4 +25,6 @@ __all__ = (
     ScheduleBatch,
     InferTimePredictor,
     AIConfiguratorTimePredictor,
+    decode_past_kv_lengths,
+    normalize_decode_request_info,
 )

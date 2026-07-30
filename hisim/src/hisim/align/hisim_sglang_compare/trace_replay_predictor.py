@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from hisim_sglang_compare import event_log
+from hisim.time_predictor.base import normalize_decode_request_info
 
 
 def extract_rid_list(row: dict[str, Any]) -> list[str]:
@@ -43,6 +44,37 @@ def row_batch_id(row: dict[str, Any]) -> int:
         return int(row.get("batch_id") or 0)
     except Exception:
         return 0
+
+
+def normalize_actual_decode_batch(row: dict[str, Any]) -> dict[str, Any]:
+    mode = str(row.get("mode") or "").upper()
+    request_info = row.get("request_info") or []
+    if mode != "DECODE" or not request_info:
+        return row
+    normalized = normalize_decode_request_info(
+        request_info,
+        row.get("seq_lens_cpu"),
+    )
+    if normalized == request_info:
+        return row
+
+    out = dict(row)
+    out["request_info_raw"] = request_info
+    out["request_info"] = normalized
+    out["request_info_source"] = "seq_lens_cpu_minus_current_decode_token"
+    requests = row.get("requests")
+    if (
+        isinstance(requests, list)
+        and len(requests) == len(normalized)
+        and all(isinstance(request, dict) for request in requests)
+    ):
+        normalized_requests = []
+        for request, (_, past_kv_length) in zip(requests, normalized):
+            normalized_request = dict(request)
+            normalized_request["past_kv_length"] = past_kv_length
+            normalized_requests.append(normalized_request)
+        out["requests"] = normalized_requests
+    return out
 
 
 def actual_forward_batches(
@@ -111,7 +143,7 @@ def actual_forward_batches(
                 if key in update:
                     merged[key] = update.get(key)
             merged["cuda_duration_update_event"] = update
-        batches.append(merged)
+        batches.append(normalize_actual_decode_batch(merged))
     return sorted(batches, key=lambda row: (row.get("start_ts", row.get("ts", 0)), row.get("batch_id", 0)))
 
 

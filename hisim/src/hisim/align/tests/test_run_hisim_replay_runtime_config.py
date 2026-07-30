@@ -35,6 +35,21 @@ def test_runtime_config_defaults_without_actual_record(tmp_path):
     }
 
 
+def test_replay_reset_removes_append_only_outputs_only(tmp_path):
+    events = tmp_path / "events.jsonl"
+    engine_debug = tmp_path / "engine_init_debug.jsonl"
+    stdout = tmp_path / "replay.stdout.log"
+    events.write_text("old event\n", encoding="utf-8")
+    engine_debug.write_text("old debug\n", encoding="utf-8")
+    stdout.write_text("open redirect target\n", encoding="utf-8")
+
+    replay.reset_append_only_replay_outputs(tmp_path)
+
+    assert not events.exists()
+    assert not engine_debug.exists()
+    assert stdout.read_text(encoding="utf-8") == "open redirect target\n"
+
+
 def test_runtime_config_uses_actual_server_record(tmp_path):
     (tmp_path / "server_info.json").write_text(
         json.dumps({"attention_backend": "flashinfer", "kv_cache_dtype": "auto"}),
@@ -123,6 +138,8 @@ def test_sim_config_records_canonical_workload_identity(tmp_path):
         aic_strict_workload_distribution=True,
         aic_database_path=None,
         aic_moe_backend=None,
+        predictor_source="aiconfigurator",
+        replay_duration_source="actual",
         sim_accelerator_name="NVIDIA H100 PCIe",
         tp_size=4,
         ep_size=4,
@@ -151,3 +168,49 @@ def test_sim_config_records_canonical_workload_identity(tmp_path):
     assert config["predictor"]["workload_path"] == identity["path"]
     assert config["predictor"]["workload_sha256"] == identity["sha256"]
     assert config["predictor"]["strict_workload_distribution"] is True
+
+
+def test_trace_replay_sim_config_does_not_claim_aic_provenance(tmp_path):
+    workload = tmp_path / "canonical.jsonl"
+    workload.write_bytes(b'{"rid":"r0"}\n')
+    identity = replay.workload_identity(workload)
+    args = argparse.Namespace(
+        aic_device_name="h20_pcie",
+        model_path="model",
+        aic_database_mode="SILICON",
+        aic_prefill_scale_factor=1.0,
+        aic_decode_scale_factor=1.0,
+        aic_workload_distribution="recorded",
+        aic_strict_workload_distribution=True,
+        aic_database_path="/not/used/by/trace/replay",
+        aic_moe_backend=None,
+        predictor_source="trace_replay",
+        replay_duration_source="actual",
+        sim_accelerator_name="NVIDIA H20",
+        tp_size=8,
+        ep_size=8,
+        dp_size=1,
+        moe_a2a_backend="none",
+        moe_runner_backend="triton",
+        backend_version="0.5.9",
+    )
+    runtime = {
+        "module_kv_cache_data_type": "FP8",
+        "cuda_graph_enabled": True,
+        "cuda_graph_padding_enabled": True,
+        "cuda_graph_batch_sizes": [1],
+    }
+
+    config_path = replay.write_sim_config(
+        args, tmp_path, runtime, canonical_workload=identity
+    )
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+
+    assert config["platform"]["accelerator"]["name"] == "NVIDIA H20"
+    assert config["predictor"] == {
+        "name": "trace_replay",
+        "duration_source": "actual",
+        "model_path": "model",
+        "workload_path": identity["path"],
+        "workload_sha256": identity["sha256"],
+    }

@@ -209,6 +209,7 @@ latest_actual_dir() {
 
 write_run_command() {
   local path="${RUN_ROOT}/run_command.sh"
+  local temporary_path="${path}.tmp.$$"
   local generated_at
   generated_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   local env_vars=(
@@ -216,7 +217,9 @@ write_run_command() {
     PYTHONDONTWRITEBYTECODE
     ALIGN_RUNTIME_ROOT
     HISIM_ROOT
+    AIC_ROOT
     SGLANG_ROOT
+    PYTHONPATH
     COMPARE_ROOT
     COMPARE_PACKAGE_ROOT
     RUN_ROOT
@@ -351,8 +354,9 @@ write_run_command() {
       fi
     done
     printf '  bash ./run_align_pipeline.sh\n'
-  } >"${path}"
-  chmod +x "${path}"
+  } >"${temporary_path}"
+  chmod +x "${temporary_path}"
+  mv -f "${temporary_path}" "${path}"
 }
 
 if [[ "${SKIP_COLLECT}" == "1" && "${USER_SET_ACTUAL_DIR}" == "0" ]]; then
@@ -626,6 +630,7 @@ if [[ "${SKIP_REPLAY}" != "1" ]]; then
     --chunked-prefill-size "${CHUNKED_PREFILL_SIZE}"
     --replay-output-length-source "${REPLAY_OUTPUT_LENGTH_SOURCE}"
     --replay-duration-source "${HISIM_REPLAY_DURATION_SOURCE}"
+    --sim-accelerator-name "${AIC_SIM_ACCELERATOR_NAME}"
   )
   if [[ -n "${SGLANG_ATTENTION_BACKEND}" ]]; then
     HISIM_REPLAY_ARGS+=(--attention-backend "${SGLANG_ATTENTION_BACKEND}")
@@ -745,6 +750,12 @@ if [[ "${AIC_HISIM_REPLAY}" == "1" ]]; then
     )
     if [[ -f "${RAW_DIR}/raw_events.jsonl" ]]; then
       AIC_COMPARE_ARGS+=(--raw-dir "${RAW_DIR}")
+    fi
+    if [[ "${SKIP_COMPARE}" != "1" && -f "${COMPARE_DIR}/torch_profile_batch_summary.json" ]]; then
+      AIC_COMPARE_ARGS+=(
+        --torch-profile-summary-json
+        "${COMPARE_DIR}/torch_profile_batch_summary.json"
+      )
     fi
     "${PYTHON}" "${SCRIPT_DIR}/compare_traces.py" "${AIC_COMPARE_ARGS[@]}" \
       >"${AIC_COMPARE_STDOUT}" 2>"${AIC_COMPARE_STDERR}"

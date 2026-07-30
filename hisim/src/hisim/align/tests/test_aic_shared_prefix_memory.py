@@ -5,6 +5,7 @@ from hisim.dataset.hisim_collection import (
     infer_shared_prefix_metadata,
     shared_prefix_metadata,
 )
+from aiconfigurator.sdk.config import RuntimeConfig
 from hisim.time_predictor import FakeRequest, ScheduleBatch
 from hisim.time_predictor.aiconfigurator import AIConfiguratorTimePredictor
 from hisim.simulation.bench_serving import sample_hisim_collection_requests
@@ -178,3 +179,52 @@ def test_decode_predictor_passes_unique_kv_tokens_without_changing_latency_shape
     assert runtime.isl == 100
     assert runtime.kv_cache_num_tokens == 146
     assert latency == 0.001
+
+
+def test_breakdown_reads_component_latency_from_inference_summary():
+    predictor = object.__new__(AIConfiguratorTimePredictor)
+    predictor.decode_scale_factor = 1.0
+    predictor.prefill_scale_factor = 1.0
+    predictor.ignore_oom_sign = True
+    predictor.workload_distribution = "recorded"
+    predictor.strict_workload_distribution = True
+    predictor.moe_backend = "triton"
+    predictor.database_path = "/tmp/aic-data"
+    predictor.database_mode = "SILICON"
+    predictor.model = SimpleNamespace()
+    predictor.hw = SimpleNamespace(name="h20_pcie")
+
+    summary = SimpleNamespace(
+        get_generation_component_latency_dict=lambda: {
+            "generation_allreduce_residual_rmsnorm": {
+                "Communication/reduce": 5.0,
+                "Norm": 4.0,
+            }
+        },
+        check_oom=lambda: False,
+        check_kv_cache_oom=lambda: False,
+        get_memory=lambda: {},
+    )
+    batch = ScheduleBatch([FakeRequest(1, 100)])
+
+    predictor._record_breakdown(
+        batch=batch,
+        runtime_config=RuntimeConfig(batch_size=1, isl=100, osl=2),
+        static_mode="static_gen",
+        latency_dict={"generation_allreduce_residual_rmsnorm": 9.0},
+        source_dict={
+            "generation_allreduce_residual_rmsnorm": "estimated",
+        },
+        summary=summary,
+    )
+
+    assert predictor._last_breakdown["op_component_latency_ms"] == {
+        "generation_allreduce_residual_rmsnorm": {
+            "Communication/reduce": 5.0,
+            "Norm": 4.0,
+        }
+    }
+    assert predictor._last_breakdown["family_latency_ms"] == {
+        "Communication/reduce": 5.0,
+        "Norm": 4.0,
+    }

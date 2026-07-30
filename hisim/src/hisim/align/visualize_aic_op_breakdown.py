@@ -1749,9 +1749,27 @@ def aggregate_aic(rows: list[dict[str, Any]]) -> dict[str, Any]:
         weight = stage_decode_weight(row) if stage == "decode_avg_per_token" else 1
         batch_counts[stage] += 1
         stage_weights[stage] += weight
+        component_dict = (
+            row.get("scaled_op_component_latency_ms")
+            or row.get("op_component_latency_ms")
+            or {}
+        )
         for op_name, latency_ms in op_dict.items():
-            stage_op_raw[stage][str(op_name)] += safe_float(latency_ms) * weight
-            stage_family_raw[stage][aic_op_family(str(op_name))] += safe_float(latency_ms) * weight
+            op_name = str(op_name)
+            op_latency_ms = safe_float(latency_ms)
+            stage_op_raw[stage][op_name] += op_latency_ms * weight
+            components = component_dict.get(op_name)
+            component_total_ms = 0.0
+            if isinstance(components, dict):
+                for family, component_latency_ms in components.items():
+                    value = safe_float(component_latency_ms)
+                    component_total_ms += value
+                    stage_family_raw[stage][str(family)] += value * weight
+            residual_ms = op_latency_ms - component_total_ms
+            if not isinstance(components, dict) or abs(residual_ms) > 1e-9:
+                stage_family_raw[stage][aic_op_family(op_name)] += (
+                    residual_ms * weight
+                )
 
     stages: dict[str, dict[str, Any]] = {}
     for stage in STAGE_ORDER:
@@ -2152,12 +2170,22 @@ def aggregate_prefill_diagnostics(
             },
         )
         entry["batch_count"] += 1
-        for family, latency_ms in (
-            (row.get("scaled_family_latency_ms") or {}).items()
-        ):
-            entry["family_ms"][str(family)] += safe_float(latency_ms)
-        for op_name, latency_ms in ((row.get("scaled_op_latency_ms") or {}).items()):
-            entry["op_ms"][str(op_name)] += safe_float(latency_ms)
+        op_dict = row.get("scaled_op_latency_ms") or {}
+        component_dict = row.get("scaled_op_component_latency_ms") or {}
+        for op_name, latency_ms in op_dict.items():
+            op_name = str(op_name)
+            op_latency_ms = safe_float(latency_ms)
+            entry["op_ms"][op_name] += op_latency_ms
+            components = component_dict.get(op_name)
+            component_total_ms = 0.0
+            if isinstance(components, dict):
+                for family, component_latency_ms in components.items():
+                    value = safe_float(component_latency_ms)
+                    component_total_ms += value
+                    entry["family_ms"][str(family)] += value
+            residual_ms = op_latency_ms - component_total_ms
+            if not isinstance(components, dict) or abs(residual_ms) > 1e-9:
+                entry["family_ms"][aic_op_family(op_name)] += residual_ms
 
     prefix_rows: list[dict[str, Any]] = []
     for prefix_key in sorted(
@@ -3297,7 +3325,7 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
     )
     apply_rank_critical_path_attribution(sglang, rank_collective_skew)
     return {
-        "schema": "hisim_aic_sglang_op_breakdown.v9",
+        "schema": "hisim_aic_sglang_op_breakdown.v10",
         "inputs": {
             "actual_dir": str(actual_dir),
             "hisim_dir": str(hisim_dir),

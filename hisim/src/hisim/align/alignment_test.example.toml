@@ -22,6 +22,7 @@ expected_first_k_dense_replace = 3
 expected_moe_layer_freq = 1
 expected_dense_layers = 3
 expected_moe_layers = 17
+mape_threshold_percent = 5.0
 required_aic_files = [
   "h100_pcie.yaml",
   "data/h100_pcie/sglang/0.5.9/moe_perf.txt",
@@ -93,6 +94,7 @@ DISABLE_OVERLAP_SCHEDULE = "0"
 DISABLE_CUDA_GRAPH = "0"
 CUDA_GRAPH_MAX_BS = "64"
 SGLANG_DISABLE_SHARED_EXPERTS_FUSION = "1"
+SGLANG_ENABLE_FLASHINFER_ALLREDUCE_FUSION = "0"
 SGLANG_MOE_A2A_BACKEND = "none"
 SGLANG_MOE_RUNNER_BACKEND = "triton"
 SGLANG_EP_DISPATCH_ALGORITHM = ""

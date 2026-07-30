@@ -279,6 +279,24 @@ def test_gpu_pipeline_shell_defers_missing_replay_artifacts(tmp_path):
     assert not (tmp_path / "point/hisim_aic/iteration.jsonl").exists()
 
 
+def test_generated_run_command_atomically_replaces_itself(tmp_path):
+    initial = _run_deferred_pipeline_shell(tmp_path, "gpu")
+    assert initial.returncode == 0, initial.stdout + initial.stderr
+    command = tmp_path / "point/run_command.sh"
+
+    replay = subprocess.run(
+        ["bash", str(command)],
+        cwd=ALIGN_DIR,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert replay.returncode == 0, replay.stdout + replay.stderr
+    assert replay.stdout.count("[pipeline] RUN_ROOT=") == 1
+    assert f"[pipeline] RUN_ROOT={tmp_path / 'point'}" in replay.stdout
+
+
 def test_non_gpu_pipeline_shell_keeps_replay_reuse_fail_closed(tmp_path):
     result = _run_deferred_pipeline_shell(tmp_path, "all")
 

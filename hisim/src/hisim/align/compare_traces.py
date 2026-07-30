@@ -13,6 +13,9 @@ from statistics import mean
 from typing import Any
 
 from hisim_sglang_compare import event_log
+from hisim_sglang_compare.trace_replay_predictor import (
+    normalize_actual_decode_batch,
+)
 
 STDOUT_SUMMARY_PREFIX = "HISIM_SGLANG_STDOUT_SUMMARY "
 
@@ -132,6 +135,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--hisim-dir", required=True)
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--raw-dir", default=None, help="Optional low-intrusion raw SGLang client timing directory.")
+    parser.add_argument(
+        "--torch-profile-summary-json",
+        default=None,
+        help=(
+            "Optional immediately preceding compare output whose actual-side "
+            "torch profile batch summary can be reused after trace and batch "
+            "identity validation."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -488,6 +500,7 @@ def normalize_actual_batches(actual_dir: Path) -> list[dict[str, Any]]:
     batches = merge_actual_cuda_duration_updates(events, include_rids=include_rids)
     out = []
     for idx, row in enumerate(sorted(batches, key=lambda r: (r.get("start_ts", r.get("ts", 0)), r.get("batch_id", 0)))):
+        row = normalize_actual_decode_batch(row)
         request_info = extract_request_info(row)
         forward_duration, duration_source = batch_forward_duration_s(row)
         host_duration = host_duration_s(row)
@@ -545,6 +558,7 @@ def normalize_actual_selected_batches(actual_dir: Path) -> list[dict[str, Any]]:
     ]
     out = []
     for idx, row in enumerate(sorted(rows, key=lambda r: (r.get("ts", 0), r.get("batch_id", 0)))):
+        row = normalize_actual_decode_batch(row)
         request_info = extract_request_info(row)
         out.append(
             {
@@ -910,11 +924,52 @@ def compare_requests(actual_dir: Path, hisim_dir: Path) -> list[dict[str, Any]]:
 
 def compare_predictor_events(hisim_dir: Path, expected_count: int) -> list[dict[str, Any]]:
     events = event_log.load_jsonl(hisim_dir / "events.jsonl")
-    predictor_rows = [
-        row
-        for row in events
-        if row.get("event") in ("trace_replay_predictor", "trace_replay_predictor_child")
-    ]
+    predictor_rows = []
+    session_prefix_prewarm_depth = 0
+    for row in events:
+        event = row.get("event")
+        if event == "hisim_session_prefix_prewarm_begin":
+            session_prefix_prewarm_depth += 1
+            continue
+        if event == "hisim_session_prefix_prewarm_end":
+            session_prefix_prewarm_depth = max(0, session_prefix_prewarm_depth - 1)
+            continue
+        if event not in ("trace_replay_predictor", "trace_replay_predictor_child"):
+            continue
+        if row.get("excluded_from_metrics") or session_prefix_prewarm_depth:
+            continue
+        predictor_rows.append(row)
+    if not predictor_rows:
+        aic_rows = event_log.load_jsonl(hisim_dir / "aic_op_breakdown.jsonl")
+        iteration_rows = event_log.load_jsonl(hisim_dir / "iteration.jsonl")
+        if aic_rows:
+            predictor_rows = []
+            for idx, row in enumerate(aic_rows):
+                expected_request_info = (
+                    iteration_rows[idx].get("request_info")
+                    if idx < len(iteration_rows)
+                    else None
+                )
+                request_info = row.get("request_info")
+                matched = (
+                    expected_request_info is not None
+                    and sorted(expected_request_info or [])
+                    == sorted(request_info or [])
+                )
+                predictor_rows.append(
+                    {
+                        "event": "aic_op_breakdown_predictor",
+                        "batch_index": row.get("batch_index", idx),
+                        "request_info": request_info,
+                        "expected_request_info": expected_request_info,
+                        "matched": matched,
+                        "duration_s": row.get(
+                            "final_predicted_latency_s",
+                            row.get("predicted_latency_s"),
+                        ),
+                        "source_artifact": "aic_op_breakdown.jsonl",
+                    }
+                )
     duplicate_count = 0
     if (
         expected_count > 0
@@ -4397,10 +4452,22 @@ def write_torch_profile_batch_summary_outputs(
     rows: list[dict[str, Any]],
 ) -> None:
     event_log.dump_jsonl(out_dir / "torch_profile_batch_summary.jsonl", rows)
+    selected_trace_files = {
+        str(row["profile_trace_file"])
+        for row in rows
+        if row.get("profile_trace_file")
+    }
+    all_trace_files = set(selected_trace_files)
+    for row in rows:
+        for rank_summary in row.get("profile_rank_summaries") or []:
+            trace_file = rank_summary.get("profile_trace_file")
+            if trace_file:
+                all_trace_files.add(str(trace_file))
     summary = {
         "source": "torch_profile_batch_summary",
         "batch_count": len(rows),
-        "trace_files": sorted({row["profile_trace_file"] for row in rows}),
+        "trace_files": sorted(all_trace_files),
+        "selected_critical_path_trace_files": sorted(selected_trace_files),
         "batches": rows,
     }
     with (out_dir / "torch_profile_batch_summary.json").open(
@@ -4408,6 +4475,47 @@ def write_torch_profile_batch_summary_outputs(
     ) as f:
         json.dump(summary, f, ensure_ascii=False, indent=2, sort_keys=True)
         f.write("\n")
+
+
+def load_reusable_torch_profile_batch_summary(
+    summary_path: Path | None,
+    *,
+    actual_dir: Path,
+    actual_events: list[dict[str, Any]],
+    actual_batches: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if summary_path is None or not summary_path.is_file():
+        return []
+    try:
+        payload = json.loads(summary_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    rows = payload.get("batches")
+    if not isinstance(rows, list) or len(rows) != len(actual_batches):
+        return []
+
+    profile_dir, _, _ = torch_profile_source(actual_dir, actual_events)
+    current_trace_files = {
+        str(path.resolve()) for path in torch_profile_trace_files(profile_dir)
+    }
+    cached_trace_files = {
+        str(Path(str(path)).expanduser().resolve())
+        for path in payload.get("trace_files") or []
+    }
+    if current_trace_files != cached_trace_files:
+        return []
+
+    for row, actual in zip(rows, actual_batches):
+        for key in ("batch_index", "mode", "batch_size", "rid_list", "request_info"):
+            if row.get(key) != actual.get(key):
+                return []
+
+    reused_rows = []
+    for row in rows:
+        reused = dict(row)
+        reused["profile_summary_reuse_source"] = str(summary_path.resolve())
+        reused_rows.append(reused)
+    return reused_rows
 
 
 def write_torch_profile_batch_trace(
@@ -4501,16 +4609,24 @@ def write_chrome_trace(
     actual_dir: Path,
     hisim_dir: Path,
     raw_dir: Path | None = None,
+    torch_profile_summary_json: Path | None = None,
 ) -> int:
     actual_events = event_log.load_jsonl(actual_dir / "events.jsonl")
     actual_base_s = actual_trace_base_s(actual, actual_events)
     actual_projection_by_batch = build_actual_scheduler_projections(actual_dir, actual)
-    torch_profile_batches = build_torch_profile_batch_summary(
-        actual_dir,
-        actual_events,
-        actual_base_s,
-        actual,
+    torch_profile_batches = load_reusable_torch_profile_batch_summary(
+        torch_profile_summary_json,
+        actual_dir=actual_dir,
+        actual_events=actual_events,
+        actual_batches=actual,
     )
+    if not torch_profile_batches:
+        torch_profile_batches = build_torch_profile_batch_summary(
+            actual_dir,
+            actual_events,
+            actual_base_s,
+            actual,
+        )
     if torch_profile_batches:
         write_torch_profile_batch_summary_outputs(out_path.parent, torch_profile_batches)
     has_cuda_event_batches = any(
@@ -5082,6 +5198,11 @@ def main() -> None:
     hisim_dir = Path(args.hisim_dir).resolve()
     out_dir = Path(args.out_dir).resolve()
     raw_dir = Path(args.raw_dir).resolve() if args.raw_dir else None
+    torch_profile_summary_json = (
+        Path(args.torch_profile_summary_json).resolve()
+        if args.torch_profile_summary_json
+        else None
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
 
     actual = normalize_actual_batches(actual_dir)
@@ -5099,6 +5220,7 @@ def main() -> None:
         actual_dir=actual_dir,
         hisim_dir=hisim_dir,
         raw_dir=raw_dir,
+        torch_profile_summary_json=torch_profile_summary_json,
     )
     write_resource_timeline(actual_dir, hisim_dir, out_dir / "resource_timeline.jsonl")
     write_summary(out_dir, actual, hisim, rows, output_length_mismatches, semantic_summary)

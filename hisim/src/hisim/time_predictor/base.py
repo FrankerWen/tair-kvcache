@@ -9,6 +9,78 @@ from hisim.utils import get_logger
 logger = get_logger("hisim")
 
 
+def _integer_sequence(value) -> list[int]:
+    if value is None:
+        return []
+    if hasattr(value, "tolist"):
+        try:
+            value = value.tolist()
+        except Exception:
+            return []
+    if not isinstance(value, (list, tuple)):
+        return []
+    values = []
+    for item in value:
+        try:
+            values.append(int(item))
+        except (TypeError, ValueError):
+            return []
+    return values
+
+
+def normalize_decode_request_info(
+    request_info: list[list[int]],
+    seq_lens_cpu,
+) -> list[list[int]]:
+    """Use SGLang's physical decode sequence lengths when they are available.
+
+    ``seq_lens_cpu`` includes the token being processed by the current decode
+    forward. AIC's ``RuntimeConfig.isl`` is the KV length before that token and
+    its generation phase queries ``s=isl+1``, so the normalized past-KV length
+    is ``seq_len-1``.
+
+    This matters at the first decode after a later chunked-prefill admission:
+    SGLang's request object can still expose empty ``prefix_indices`` and
+    ``output_ids`` even though ``seq_lens_cpu`` already contains the full
+    prompt. Reusing those stale request fields can otherwise turn a physical
+    513-token decode into an AIC query near sequence length 1.
+    """
+
+    seq_lens = _integer_sequence(seq_lens_cpu)
+    if len(seq_lens) != len(request_info):
+        return [list(item) for item in request_info]
+    return [[1, max(seq_len - 1, 0)] for seq_len in seq_lens]
+
+
+def decode_past_kv_lengths(batch, reqs: list) -> list[int]:
+    """Return physical pre-token KV lengths for a live SGLang decode batch."""
+
+    seq_lens = _integer_sequence(getattr(batch, "seq_lens_cpu", None))
+    if len(seq_lens) == len(reqs):
+        return [max(seq_len - 1, 0) for seq_len in seq_lens]
+
+    lengths = []
+    for req in reqs:
+        prefix_indices = getattr(req, "prefix_indices", None)
+        output_ids = getattr(req, "output_ids", None)
+        origin_input_ids = getattr(req, "origin_input_ids", None)
+        if origin_input_ids is None:
+            origin_input_ids = getattr(req, "input_ids", None)
+        prefix_len = len(prefix_indices) if prefix_indices is not None else 0
+        output_len = len(output_ids) if output_ids is not None else 0
+        origin_input_len = (
+            len(origin_input_ids) if origin_input_ids is not None else 0
+        )
+        prior_output_len = max(output_len - 1, 0)
+        lengths.append(
+            max(
+                prefix_len + prior_output_len,
+                origin_input_len + prior_output_len,
+            )
+        )
+    return lengths
+
+
 @dataclass
 class FakeRequest:
     input_length: int = 0
