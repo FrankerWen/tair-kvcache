@@ -127,6 +127,7 @@ ENV_DEFAULTS = {
     "WORKLOAD_TEXT_VALIDATION": "1",
     "WORKLOAD_TEXT_VALIDATION_MAX_ATTEMPTS": "8",
     "WORKLOAD_TOKEN_BASE_STEP": "1000",
+    "WORKLOAD_CPU_TOKEN_PREFLIGHT": "1",
     "WORKLOAD_CONTENT_SEED_STEP": "1",
     "WORKLOAD_EXPECTED_SHAPE_SHA256": "",
     "WORKLOAD_TEXT_CANDIDATE_CACHE": "1",
@@ -168,6 +169,9 @@ SCENARIOS = {
     "c": {"input_len": 512, "output_len": 128, "prefix_len": 0, "name": "Short Input, Short Output (No Prefix)"},
     "d": {"input_len": 512, "output_len": 1024, "prefix_len": 0, "name": "Short Input, Long Output (No Prefix)"}
 }
+
+RPS_CUDA_GRAPH_MAX_BS_OVERRIDE = 128
+RPS_CUDA_GRAPH_C_HIGH_POINT = 16
 
 
 def apply_scenario_env_overrides(scenarios: dict, environ: dict) -> None:
@@ -378,10 +382,16 @@ POINT_WORKLOAD_CONTENT_OVERRIDES: dict[str, dict[str, str]] = {}
 WORKLOAD_TEXT_RETRY_EXIT_CODE = 86
 WORKLOAD_TEXT_STATE_FILENAME = "workload_text_validation.json"
 WORKLOAD_TEXT_GUARD_POLICY = "first_token_strict.v1"
+WORKLOAD_SHAPE_SHA256_SCHEMA = "hisim_workload_shape_sha256.v1"
 EXECUTION_PHASES = ("all", "gpu", "cpu")
 WORKLOAD_TEXT_CANDIDATE_CACHE_SCHEMA = "hisim_workload_text_candidate_cache.v1"
-WORKLOAD_TEXT_CANDIDATE_FINGERPRINT_SCHEMA = (
+WORKLOAD_TEXT_REQUEST_CACHE_SCHEMA = "hisim_workload_text_request_cache.v1"
+WORKLOAD_TEXT_REQUEST_CACHE_USAGE_SCHEMA = "hisim_workload_text_request_cache_usage.v1"
+LEGACY_WORKLOAD_TEXT_CANDIDATE_FINGERPRINT_SCHEMA = (
     "hisim_workload_text_candidate_fingerprint.v1"
+)
+WORKLOAD_TEXT_CANDIDATE_FINGERPRINT_SCHEMA = (
+    "hisim_workload_text_candidate_fingerprint.v2"
 )
 _WORKLOAD_TEXT_FILE_SHA_CACHE: dict[tuple[str, int, int], str] = {}
 
@@ -516,13 +526,11 @@ def _path_file_fingerprints(root: Path, relative_paths: tuple[str, ...]) -> dict
     }
 
 
-def workload_text_candidate_fingerprint_payload(run_root: Path, env: dict) -> dict:
+def workload_text_candidate_fingerprint_payload(_run_root: Path, env: dict) -> dict:
     model_dir = Path(str(env.get("MODEL_DIR", ""))).expanduser()
     sglang_root = Path(str(env.get("SGLANG_ROOT", ""))).expanduser()
     workload_fields = (
         "WORKLOAD_MODE",
-        "NUM_PROMPTS",
-        "REQUEST_RATE",
         "GENERATE_INPUT_LEN",
         "GENERATE_OUTPUT_LEN",
         "GENERATE_SHARED_PREFIX_LEN",
@@ -563,7 +571,6 @@ def workload_text_candidate_fingerprint_payload(run_root: Path, env: dict) -> di
     return {
         "schema": WORKLOAD_TEXT_CANDIDATE_FINGERPRINT_SCHEMA,
         "guard_policy": WORKLOAD_TEXT_GUARD_POLICY,
-        "point": run_root.name,
         "content_parameter": workload_content_parameter(env),
         "workload": {field: str(env.get(field, "")) for field in workload_fields},
         "runtime": {field: str(env.get(field, "")) for field in runtime_fields},
@@ -609,6 +616,259 @@ def workload_text_candidate_cache_path(run_root: Path, env: dict) -> Path:
     return workload_text_candidate_cache_dir(env) / f"{fingerprint}.json"
 
 
+def workload_text_request_cache_path(run_root: Path, env: dict) -> Path:
+    """Return the input-shape scoped cache for individually safe requests.
+
+    The cache deliberately shares the candidate fingerprint (which excludes
+    point/rate/request-count) but stores rows by RID.  A point can therefore
+    reuse only the request indices that have already passed a real guard; it
+    never reuses a whole point's guard or shape hash.
+    """
+    fingerprint, _ = workload_text_candidate_fingerprint(run_root, env)
+    return workload_text_candidate_cache_dir(env) / f"{fingerprint}.requests.json"
+
+
+def _request_cache_usage_path(run_root: Path) -> Path:
+    return run_root / "workload_text_request_cache_usage.json"
+
+
+def _request_cache_eligible(env: dict) -> bool:
+    # Shared-prefix rows must keep one common prefix.  Until the canonical
+    # GSP materializer has equivalent per-request suffix merging, fail closed
+    # for those workloads and only reuse legacy no-prefix rows.
+    return (
+        workload_content_parameter(env) == "GENERATE_TOKEN_BASE"
+        and not str(env.get("CANONICAL_WORKLOAD_PATH", "") or "").strip()
+        and int(env.get("GENERATE_SHARED_PREFIX_LEN", "0") or 0) == 0
+    )
+
+
+def _load_workload_rows(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    rows: list[dict] = []
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                row = json.loads(line)
+                if isinstance(row, dict):
+                    rows.append(row)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return []
+    return rows
+
+
+def _request_cache_compatible(cache: dict, env: dict) -> bool:
+    return (
+        cache.get("schema") == WORKLOAD_TEXT_REQUEST_CACHE_SCHEMA
+        and int(cache.get("input_length", -1))
+        == int(env.get("GENERATE_INPUT_LEN", -2))
+        and int(cache.get("output_length", -1))
+        == int(env.get("GENERATE_OUTPUT_LEN", -2))
+        and int(cache.get("shared_prefix_length", -1))
+        == int(env.get("GENERATE_SHARED_PREFIX_LEN", -2))
+    )
+
+
+def _merge_request_cache_from_guard(
+    run_root: Path, env: dict, guard: dict, *, cache_path: Path | None = None
+) -> dict | None:
+    """Persist rows whose token-one payload was valid in the latest guard.
+
+    Failed rows are removed so a transiently unsafe cached row cannot poison
+    later candidates.  This function stores only input rows, never output text,
+    timings, expert routing, or a passed whole-workload guard.
+    """
+    if not _request_cache_eligible(env):
+        return None
+    validation = guard.get("stream_text_validation") or {}
+    if guard.get("infrastructure_reasons"):
+        return None
+    dataset_path = Path(str(guard.get("dataset_path") or env.get("BENCH_DATASET_PATH", "")))
+    rows = _load_workload_rows(dataset_path)
+    if not rows:
+        return None
+    path = cache_path or workload_text_request_cache_path(run_root, env)
+    cache = _load_json_file(path) or {}
+    if not _request_cache_compatible(cache, env):
+        cache = {
+            "schema": WORKLOAD_TEXT_REQUEST_CACHE_SCHEMA,
+            "input_length": int(env.get("GENERATE_INPUT_LEN", "0") or 0),
+            "output_length": int(env.get("GENERATE_OUTPUT_LEN", "0") or 0),
+            "shared_prefix_length": int(env.get("GENERATE_SHARED_PREFIX_LEN", "0") or 0),
+            "rows": {},
+        }
+    cached_rows = {
+        str(key): dict(value)
+        for key, value in (cache.get("rows") or {}).items()
+        if isinstance(value, dict)
+    }
+    invalid_rids = {
+        str(rid)
+        for rid in (
+            validation.get("invalid_rids")
+            or validation.get("failed_request_rids")
+            or []
+        )
+    }
+    for rid in invalid_rids:
+        cached_rows.pop(rid, None)
+    for row in rows:
+        rid = str(row.get("rid", ""))
+        input_ids = row.get("input_ids")
+        if not rid or rid in invalid_rids or not isinstance(input_ids, list):
+            continue
+        if len(input_ids) != int(row.get("input_length", -1)):
+            continue
+        cached_rows[rid] = {
+            "input_ids": [int(token_id) for token_id in input_ids],
+            "input_length": int(row.get("input_length", 0)),
+            "final_prefix_cache_len": int(row.get("final_prefix_cache_len", 0) or 0),
+            "source_content_value": str(guard.get("content_value", "")),
+        }
+    cache["rows"] = cached_rows
+    cache["updated_at_unix"] = time.time()
+    _atomic_write_json(path, cache)
+    return {
+        "schema": WORKLOAD_TEXT_REQUEST_CACHE_USAGE_SCHEMA,
+        "cache_path": str(path),
+        "cached_request_count": len(cached_rows),
+        "invalid_rids": sorted(invalid_rids),
+    }
+
+
+def _bootstrap_workload_text_request_cache(run_root: Path, env: dict) -> None:
+    """Migrate safe request rows from already completed sibling points."""
+    if not _request_cache_eligible(env):
+        return
+    path = workload_text_request_cache_path(run_root, env)
+    if path.is_file():
+        return
+    input_len = int(env.get("GENERATE_INPUT_LEN", "0") or 0)
+    output_len = int(env.get("GENERATE_OUTPUT_LEN", "0") or 0)
+    for sibling in sorted(COMPARE_ROOT.glob("sweep_*")):
+        if sibling == run_root:
+            continue
+        for phase in ("actual", "raw"):
+            guard = _load_json_file(workload_text_guard_path(sibling, phase))
+            if not guard or not guard.get("passed"):
+                continue
+            if not guard.get("stream_text_validation", {}).get("applicable", True):
+                continue
+            source_env = dict(env)
+            source_env["BENCH_DATASET_PATH"] = str(sibling / "bench_serving_dataset.jsonl")
+            source_env["GENERATE_INPUT_LEN"] = str(input_len)
+            source_env["GENERATE_OUTPUT_LEN"] = str(output_len)
+            source_env["GENERATE_SHARED_PREFIX_LEN"] = "0"
+            merged = _merge_request_cache_from_guard(
+                sibling, source_env, guard, cache_path=path
+            )
+            if merged and merged.get("cached_request_count", 0):
+                return
+
+
+def _normalized_legacy_workload_text_fingerprint_payload(
+    payload: dict,
+) -> dict | None:
+    if payload.get("schema") != LEGACY_WORKLOAD_TEXT_CANDIDATE_FINGERPRINT_SCHEMA:
+        return None
+    normalized = dict(payload)
+    normalized["schema"] = WORKLOAD_TEXT_CANDIDATE_FINGERPRINT_SCHEMA
+    normalized.pop("point", None)
+    workload = dict(normalized.get("workload") or {})
+    workload.pop("REQUEST_RATE", None)
+    workload.pop("NUM_PROMPTS", None)
+    normalized["workload"] = workload
+    return normalized
+
+
+def _workload_text_candidate_cache_rank(candidate: dict) -> tuple[bool, bool, float]:
+    return (
+        bool(candidate.get("actual_passed")),
+        bool(candidate.get("raw_passed")),
+        float(candidate.get("updated_at_unix") or 0.0),
+    )
+
+
+def _migrate_legacy_workload_text_candidate_cache(
+    run_root: Path, env: dict, *, fingerprint: str, payload: dict
+) -> dict | None:
+    cache_dir = workload_text_candidate_cache_dir(env)
+    if not cache_dir.is_dir():
+        return None
+
+    merged_candidates: dict[tuple[str, str], dict] = {}
+    source_fingerprints = []
+    for legacy_path in sorted(cache_dir.glob("*.json")):
+        legacy_cache = _load_json_file(legacy_path)
+        if (
+            not legacy_cache
+            or legacy_cache.get("schema") != WORKLOAD_TEXT_CANDIDATE_CACHE_SCHEMA
+            or _normalized_legacy_workload_text_fingerprint_payload(
+                legacy_cache.get("fingerprint_payload") or {}
+            )
+            != payload
+        ):
+            continue
+        source_fingerprints.append(str(legacy_cache.get("fingerprint") or ""))
+        for candidate in legacy_cache.get("candidates") or []:
+            if (
+                not isinstance(candidate, dict)
+                or candidate.get("content_parameter") in (None, "")
+                or candidate.get("content_value") in (None, "")
+                or not (candidate.get("raw_passed") or candidate.get("actual_passed"))
+            ):
+                continue
+            key = (
+                str(candidate["content_parameter"]),
+                str(candidate["content_value"]),
+            )
+            previous = merged_candidates.get(key)
+            if previous is None:
+                merged_candidates[key] = dict(candidate)
+                continue
+            preferred = max(
+                (previous, candidate), key=_workload_text_candidate_cache_rank
+            )
+            merged = dict(preferred)
+            for phase in ("raw", "actual"):
+                merged[f"{phase}_passed"] = bool(
+                    previous.get(f"{phase}_passed")
+                    or candidate.get(f"{phase}_passed")
+                )
+                passed_times = [
+                    float(item.get(f"{phase}_passed_at_unix") or 0.0)
+                    for item in (previous, candidate)
+                ]
+                if max(passed_times):
+                    merged[f"{phase}_passed_at_unix"] = max(passed_times)
+            merged["updated_at_unix"] = max(
+                float(previous.get("updated_at_unix") or 0.0),
+                float(candidate.get("updated_at_unix") or 0.0),
+            )
+            merged_candidates[key] = merged
+
+    if not merged_candidates:
+        return None
+
+    cache = {
+        "schema": WORKLOAD_TEXT_CANDIDATE_CACHE_SCHEMA,
+        "fingerprint": fingerprint,
+        "fingerprint_payload": payload,
+        "candidates": list(merged_candidates.values()),
+        "migrated_from_fingerprints": sorted(set(source_fingerprints)),
+        "updated_at_unix": time.time(),
+    }
+    cache_path = cache_dir / f"{fingerprint}.json"
+    _atomic_write_json(cache_path, cache)
+    print(
+        f"[sweeps] Migrated {len(source_fingerprints)} point-scoped stream-text "
+        f"candidate caches into input-shape fingerprint {fingerprint[:12]} "
+        f"for {run_root.name}."
+    )
+    return cache
+
+
 def _load_workload_text_candidate_cache(run_root: Path, env: dict) -> dict | None:
     if not workload_text_candidate_cache_enabled(env):
         return None
@@ -617,13 +877,15 @@ def _load_workload_text_candidate_cache(run_root: Path, env: dict) -> dict | Non
         workload_text_candidate_cache_dir(env) / f"{fingerprint}.json"
     )
     if (
-        not cache
-        or cache.get("schema") != WORKLOAD_TEXT_CANDIDATE_CACHE_SCHEMA
-        or cache.get("fingerprint") != fingerprint
-        or cache.get("fingerprint_payload") != payload
+        cache
+        and cache.get("schema") == WORKLOAD_TEXT_CANDIDATE_CACHE_SCHEMA
+        and cache.get("fingerprint") == fingerprint
+        and cache.get("fingerprint_payload") == payload
     ):
-        return None
-    return cache
+        return cache
+    return _migrate_legacy_workload_text_candidate_cache(
+        run_root, env, fingerprint=fingerprint, payload=payload
+    )
 
 
 def _select_cached_workload_text_candidate(
@@ -645,11 +907,7 @@ def _select_cached_workload_text_candidate(
         return None
     return max(
         candidates,
-        key=lambda candidate: (
-            bool(candidate.get("actual_passed")),
-            bool(candidate.get("raw_passed")),
-            float(candidate.get("updated_at_unix") or 0.0),
-        ),
+        key=_workload_text_candidate_cache_rank,
     )
 
 
@@ -675,6 +933,11 @@ def _update_workload_text_candidate_cache(
     run_root: Path, env: dict, *, phase: str, guard: dict
 ) -> None:
     if not workload_text_candidate_cache_enabled(env) or not guard.get("passed"):
+        return
+    if guard.get("request_cache_reused") or guard.get("content_mode") == "mixed_request_cache":
+        # A mixed candidate contains input rows from multiple seeds.  It is
+        # valid only after this point's raw/actual guard and must not be
+        # advertised as a reusable whole-workload seed to another point.
         return
     parameter = workload_content_parameter(env)
     content_value = str(env.get(parameter, ""))
@@ -728,6 +991,7 @@ def _update_workload_text_candidate_cache(
     candidate[f"{phase}_passed_at_unix"] = time.time()
     candidate["dataset_sha256"] = guard.get("dataset_sha256")
     candidate["shape_sha256"] = guard.get("shape_sha256")
+    candidate["shape_sha256_schema"] = guard.get("shape_sha256_schema")
     candidate["warning_reasons"] = list(guard.get("warning_reasons") or [])
     candidate["source_point"] = run_root.name
     candidate["updated_at_unix"] = time.time()
@@ -749,6 +1013,10 @@ def _matching_workload_text_state(run_root: Path, env: dict) -> dict | None:
         or str(state.get("base_content_value")) != base_value
     ):
         return None
+    if state.get("shape_sha256_schema") != WORKLOAD_SHAPE_SHA256_SCHEMA:
+        state = dict(state)
+        state["expected_shape_sha256"] = ""
+        state["shape_sha256_schema"] = WORKLOAD_SHAPE_SHA256_SCHEMA
     return state
 
 
@@ -825,9 +1093,7 @@ def apply_point_workload_content_override(run_root: Path, env: dict) -> None:
                 "content_parameter": parameter,
                 "content_value": str(cached_candidate["content_value"]),
                 "base_content_value": base_value,
-                "expected_shape_sha256": str(
-                    cached_candidate.get("shape_sha256") or ""
-                ),
+                "expected_shape_sha256": "",
                 "candidate_source": "fingerprint_cache",
                 "candidate_cache_fingerprint": fingerprint,
             }
@@ -901,6 +1167,23 @@ def record_workload_text_guard(
     if not guard:
         return None
 
+    # The raw materializer may have reused individually safe input rows from
+    # an earlier candidate.  Carry that provenance into the guard/state and
+    # keep it out of the whole-candidate cache: a mixed dataset must still pass
+    # the current point's real guard before it can be used.
+    usage = _load_json_file(_request_cache_usage_path(run_root)) or {}
+    if usage.get("schema") == WORKLOAD_TEXT_REQUEST_CACHE_USAGE_SCHEMA:
+        guard = dict(guard)
+        guard["request_cache_path"] = usage.get("cache_path")
+        guard["request_cache_hits"] = list(usage.get("cache_hits") or [])
+        guard["request_cache_reused"] = bool(usage.get("cache_hits"))
+        guard["content_mode"] = (
+            "mixed_request_cache"
+            if usage.get("cache_hits")
+            else "generated_sequence"
+        )
+        _atomic_write_json(workload_text_guard_path(run_root, phase), guard)
+
     parameter = workload_content_parameter(env)
     content_value = str(env.get(parameter, ""))
     base_value = str(
@@ -911,6 +1194,7 @@ def record_workload_text_guard(
         "scenario": run_root.name,
         "content_parameter": parameter,
         "base_content_value": base_value,
+        "shape_sha256_schema": WORKLOAD_SHAPE_SHA256_SCHEMA,
         "candidate_values": [],
         "attempts": [],
     }
@@ -936,6 +1220,9 @@ def record_workload_text_guard(
         }
     )
     state["current_content_value"] = content_value
+    state["shape_sha256_schema"] = str(
+        guard.get("shape_sha256_schema") or WORKLOAD_SHAPE_SHA256_SCHEMA
+    )
     state["candidate_source"] = str(
         env.get("WORKLOAD_TEXT_CANDIDATE_SOURCE", "generated_sequence")
     )
@@ -950,6 +1237,7 @@ def record_workload_text_guard(
     elif guard.get("retryable"):
         state["selected_content_value"] = None
     _write_workload_text_state(run_root, state)
+    _merge_request_cache_from_guard(run_root, env, guard)
     _update_workload_text_candidate_cache(
         run_root,
         env,
@@ -1378,6 +1666,28 @@ def raw_lead_available(
     return raw_lead_dataset_path(run_root) is not None
 
 
+def apply_rps_cuda_graph_policy(
+    scenario_key: str,
+    method_key: str,
+    point_val: int,
+    env: dict,
+) -> None:
+    """Raise the capture ceiling for RPS points known to cross the graph boundary."""
+    if method_key != "rps":
+        return
+    is_c_high_point = (
+        scenario_key == "c" and int(point_val) >= RPS_CUDA_GRAPH_C_HIGH_POINT
+    )
+    if scenario_key != "d" and not is_c_high_point:
+        return
+    configured_max_bs = int(
+        env.get("CUDA_GRAPH_MAX_BS", ENV_DEFAULTS["CUDA_GRAPH_MAX_BS"])
+    )
+    env["CUDA_GRAPH_MAX_BS"] = str(
+        max(configured_max_bs, RPS_CUDA_GRAPH_MAX_BS_OVERRIDE)
+    )
+
+
 def build_point_workload_env(
     scenario_key: str,
     method_key: str,
@@ -1464,6 +1774,8 @@ def build_point_workload_env(
         env["RANDOM_INPUT_LEN"] = str(scenario["input_len"])
         env["RANDOM_OUTPUT_LEN"] = str(scenario["output_len"])
 
+    apply_rps_cuda_graph_policy(scenario_key, method_key, point_val, env)
+
     if (
         is_generated_shared_prefix_scenario(scenario_key)
         and env.get("GSP_SESSION_PREFIX_PREWARM") == "1"
@@ -1508,6 +1820,9 @@ def build_point_workload_env(
         )
 
     apply_point_workload_content_override(run_root, env)
+    request_cache_path = workload_text_request_cache_path(run_root, env)
+    env["WORKLOAD_TEXT_REQUEST_CACHE_PATH"] = str(request_cache_path)
+    _bootstrap_workload_text_request_cache(run_root, env)
     return env, num_prompts, request_rate
 
 
@@ -2459,6 +2774,102 @@ def validate_mape_payload(
     return issues
 
 
+def actual_canonical_workload_integrity(
+    canonical_rows: list[dict], actual_rows: list[dict]
+) -> tuple[dict[str, int], list[str]]:
+    """Validate actual request identity while treating ingress order as diagnostic."""
+    canonical_rids = [str(row.get("rid")) for row in canonical_rows]
+    actual_rids = [str(row.get("rid")) for row in actual_rows]
+    canonical_rid_set = set(canonical_rids)
+
+    actual_rid_counts: dict[str, int] = {}
+    for rid in actual_rids:
+        actual_rid_counts[rid] = actual_rid_counts.get(rid, 0) + 1
+    actual_rid_set = set(actual_rids)
+    invalid_rid_count = sum(rid in {"", "None"} for rid in actual_rids)
+    duplicate_rid_count = sum(
+        count - 1 for count in actual_rid_counts.values() if count > 1
+    )
+    missing_rid_count = len(canonical_rid_set - actual_rid_set)
+    extra_rid_count = len(actual_rid_set - canonical_rid_set)
+    order_mismatch_count = sum(
+        actual != canonical
+        for actual, canonical in zip(actual_rids, canonical_rids)
+    ) + abs(len(actual_rids) - len(canonical_rids))
+
+    order_inversion_count = 0
+    if not any(
+        (
+            invalid_rid_count,
+            duplicate_rid_count,
+            missing_rid_count,
+            extra_rid_count,
+        )
+    ):
+        canonical_position = {
+            rid: index for index, rid in enumerate(canonical_rids)
+        }
+        actual_positions = [canonical_position[rid] for rid in actual_rids]
+        order_inversion_count = sum(
+            left > right
+            for index, left in enumerate(actual_positions)
+            for right in actual_positions[index + 1 :]
+        )
+
+    actual_by_rid = {str(row.get("rid")): row for row in actual_rows}
+    input_ids_mismatch_count = 0
+    input_length_mismatch_count = 0
+    requested_output_length_mismatch_count = 0
+    output_length_mismatch_count = 0
+    for canonical_row in canonical_rows:
+        actual_row = actual_by_rid.get(str(canonical_row.get("rid")))
+        if actual_row is None:
+            continue
+        if actual_row.get("input_ids") != canonical_row.get("input_ids"):
+            input_ids_mismatch_count += 1
+        if actual_row.get("input_length") != canonical_row.get("input_length"):
+            input_length_mismatch_count += 1
+        expected_output_length = canonical_row.get("output_length")
+        if actual_row.get("requested_output_length") != expected_output_length:
+            requested_output_length_mismatch_count += 1
+        if actual_row.get("output_length") != expected_output_length:
+            output_length_mismatch_count += 1
+
+    diagnostics = {
+        "actual_request_count": len(actual_rows),
+        "actual_invalid_rid_count": invalid_rid_count,
+        "actual_duplicate_rid_count": duplicate_rid_count,
+        "actual_missing_rid_count": missing_rid_count,
+        "actual_extra_rid_count": extra_rid_count,
+        "actual_rid_order_mismatch_count": order_mismatch_count,
+        "actual_rid_order_inversion_count": order_inversion_count,
+        "actual_input_ids_mismatch_count": input_ids_mismatch_count,
+        "actual_input_length_mismatch_count": input_length_mismatch_count,
+        "actual_requested_output_length_mismatch_count": (
+            requested_output_length_mismatch_count
+        ),
+        "actual_output_length_mismatch_count": output_length_mismatch_count,
+    }
+    issues = [
+        f"{name}={count}"
+        for name, count in (
+            ("actual invalid RID count", invalid_rid_count),
+            ("actual duplicate RID count", duplicate_rid_count),
+            ("actual missing RID count", missing_rid_count),
+            ("actual extra RID count", extra_rid_count),
+            ("actual input_ids mismatch count", input_ids_mismatch_count),
+            ("actual input_length mismatch count", input_length_mismatch_count),
+            (
+                "actual requested_output_length mismatch count",
+                requested_output_length_mismatch_count,
+            ),
+            ("actual output_length mismatch count", output_length_mismatch_count),
+        )
+        if count
+    ]
+    return diagnostics, issues
+
+
 def canonical_workload_integrity(
     run_root: Path, env: dict
 ) -> tuple[dict[str, object], list[str]]:
@@ -2568,9 +2979,10 @@ def canonical_workload_integrity(
             )
 
     actual_rows = _load_jsonl_rows(run_root / "actual" / "requests.jsonl")
-    actual_rids = [str(row.get("rid")) for row in actual_rows]
-    if actual_rids != rids:
-        issues.append("actual/canonical RID order mismatch")
+    actual_workload, actual_workload_issues = actual_canonical_workload_integrity(
+        rows, actual_rows
+    )
+    issues.extend(actual_workload_issues)
     actual_by_rid = {str(row.get("rid")): row for row in actual_rows}
     unexpected_radix_eviction_count = 0
     missing_cache_observation_count = 0
@@ -2711,6 +3123,7 @@ def canonical_workload_integrity(
             "num_groups": manifest.get("num_groups"),
             "prompts_per_group": manifest.get("prompts_per_group"),
             "request_count": len(rows),
+            **actual_workload,
             "adjacent_same_group_count": adjacent_same_group_count,
             "round_robin_dispatch_mismatch_count": (
                 round_robin_dispatch_mismatch_count
@@ -4015,8 +4428,10 @@ def acc_bench_result_matches_raw_lead(
         return False
     if expected_workload_sha and dataset.get("workload_sha256") != expected_workload_sha:
         return False
-    if workload_env and not workload_manifest_matches_env(
-        Path(dataset_path), workload_env
+    if (
+        workload_env
+        and workload_env.get("CANONICAL_WORKLOAD_PATH")
+        and not workload_manifest_matches_env(Path(dataset_path), workload_env)
     ):
         return False
     if workload_env:

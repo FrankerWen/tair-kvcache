@@ -18,6 +18,7 @@ from alignment_test_config import (
     ConfigError,
     VALID_METHODS,
     VALID_SCENARIOS,
+    apply_environment,
     prepare_compare_root,
 )
 
@@ -45,6 +46,25 @@ MISMATCH_FIELDS = (
     "shape_mismatch_count",
     "strict_mismatch_count",
 )
+
+
+def expected_request_count_from_resolved(
+    resolved: Any,
+    method: str,
+    scenario: str,
+    point: int,
+) -> int:
+    if method == "single_batch":
+        return int(point)
+    apply_environment(resolved)
+    import run_sweeps
+
+    num_prompts, _ = run_sweeps.acc_bench_workload(
+        method,
+        point,
+        scenario_key=scenario,
+    )
+    return int(num_prompts)
 
 
 def utc_iso() -> str:
@@ -132,7 +152,16 @@ def check_request_completeness(
             for key in ("num_requests", "completed")
         }
         result["raw"] = raw_counts
+        present_raw_counts = {
+            key: value
+            for key, value in raw_counts.items()
+            if value is not None
+        }
+        if not present_raw_counts:
+            issues.append("raw_request_count:missing")
         for key, value in raw_counts.items():
+            if value is None:
+                continue
             if value != expected_request_count:
                 issues.append(
                     f"raw_request_count:{key}={value}:"
@@ -522,6 +551,7 @@ def matching_review(
     key: str,
     *,
     config_sha256: str,
+    review_contract_sha256: str,
     mape_sha256: str | None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     entries = reviews.get("reviews")
@@ -536,8 +566,15 @@ def matching_review(
         return None, "classification_not_accepted"
     if not str(entry.get("reason") or "").strip():
         return None, "review_reason_missing"
-    if entry.get("config_sha256") != config_sha256:
-        return None, "review_config_sha256_stale"
+    stored_review_contract_sha256 = entry.get("review_contract_sha256")
+    if stored_review_contract_sha256 is None:
+        # Preserve fail-closed behavior for reviews written before the
+        # dedicated contract existed. They can be explicitly rebound after
+        # the current point and MAPE artifact pass integrity checks.
+        if entry.get("config_sha256") != config_sha256:
+            return None, "review_config_sha256_stale"
+    elif stored_review_contract_sha256 != review_contract_sha256:
+        return None, "review_contract_sha256_stale"
     if not mape_sha256 or entry.get("mape_sha256") != mape_sha256:
         return None, "review_mape_sha256_stale"
     return entry, None
@@ -554,6 +591,7 @@ def evaluate_point(
     threshold_percent: float,
     expected_gpu_count: int,
     expected_request_count: int,
+    review_contract_sha256: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     point_root = point_root_path(compare_root, method, scenario, point)
     issues: list[str] = []
@@ -616,6 +654,9 @@ def evaluate_point(
         reviews,
         key,
         config_sha256=config_sha256,
+        review_contract_sha256=(
+            review_contract_sha256 or config_sha256
+        ),
         mape_sha256=mape.get("artifact_sha256"),
     )
     if issues:
@@ -646,6 +687,9 @@ def evaluate_point(
         "point": point,
         "chain": chain,
         "config_sha256": config_sha256,
+        "review_contract_sha256": (
+            review_contract_sha256 or config_sha256
+        ),
         "threshold_percent": threshold_percent,
         "status": status,
         "exit_code": exit_code,
@@ -690,10 +734,11 @@ def evaluate_from_resolved(
         raise ConfigError(f"scenario is not enabled: {scenario}")
     if point not in resolved.suite["points"]:
         raise ConfigError(f"point is not enabled: {point}")
-    expected_request_count = (
-        point
-        if method == "single_batch"
-        else int(resolved.environment["GSP_RPS_NUM_PROMPTS"])
+    expected_request_count = expected_request_count_from_resolved(
+        resolved,
+        method,
+        scenario,
+        point,
     )
     return evaluate_point(
         compare_root=resolved.compare_root,
@@ -707,6 +752,7 @@ def evaluate_from_resolved(
         ),
         expected_gpu_count=len(resolved.topology["gpu_indices"]),
         expected_request_count=expected_request_count,
+        review_contract_sha256=resolved.review_contract_sha256,
     )
 
 
@@ -747,6 +793,7 @@ def review_point(
         "reason": reason.strip(),
         "reviewed_at": utc_iso(),
         "config_sha256": resolved.config_sha256,
+        "review_contract_sha256": resolved.review_contract_sha256,
         "mape_artifact": mape["artifact"],
         "mape_sha256": mape_sha256,
         "high_mape_metrics": gate["high_mape"]["metrics"],

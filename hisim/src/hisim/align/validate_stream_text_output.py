@@ -11,6 +11,7 @@ from pathlib import Path
 
 
 RETRYABLE_EXIT_CODE = 86
+WORKLOAD_SHAPE_SHA256_SCHEMA = "hisim_workload_shape_sha256.v1"
 SHAPE_FIELDS = (
     "rid",
     "timestamp",
@@ -162,6 +163,7 @@ def validate_stream_text_output(
         "dataset_path": str(dataset_path),
         "dataset_sha256": dataset_sha256,
         "shape_sha256": shape_sha256,
+        "shape_sha256_schema": WORKLOAD_SHAPE_SHA256_SCHEMA,
         "expected_shape_sha256": expected_shape_sha256 or None,
         "expected_request_count": expected_request_count,
         "dataset_request_count": dataset_request_count,

@@ -13,7 +13,7 @@
 | `MAX_TOTAL_TOKENS` / `--max-total-tokens` | `655360` | 自动推导 | 直接影响 KV pool/token budget 和调度水位。 |
 | `MEM_FRACTION_STATIC` / `--mem-fraction-static` | `0.70` | 自动推导 | 影响可用于 KV cache 的显存比例。 |
 | `CHUNKED_PREFILL_SIZE` / `--chunked-prefill-size` | `8192` | 自动推导 | 影响 prefill chunking、batch shape 和调度节奏。 |
-| `CUDA_GRAPH_MAX_BS` / `--cuda-graph-max-bs` | `64` | 自动推导 | 覆盖 CUDA graph capture 的 batch-size 上限。 |
+| `CUDA_GRAPH_MAX_BS` / `--cuda-graph-max-bs` | `64` | 自动推导 | 覆盖 CUDA graph capture 的 batch-size 上限；RPS sweep 对 `d` 全部点以及 `c` 的 RPS>=16 点逐点提升到至少 `128`，single-batch 和其它场景保持默认值。 |
 | `SGLANG_EP_DISPATCH_ALGORITHM` / `--ep-dispatch-algorithm` | `fake` | `None`，部分条件下转 `static` | 影响 MoE expert dispatch/routing 相关路径；只有当前模型 TopK 路径实际消费 `ExpertLocationDispatchInfo` 时才会真正改变 routing。 |
 | `SGLANG_DISABLE_SHARED_EXPERTS_FUSION` / `--disable-shared-experts-fusion` | `1` | `False` | 禁用 DeepSeek shared experts fusion，让 shared experts 走单独路径而不是 fused MoE 路径。 |
 | `SGLANG_ENABLE_JIT_DEEPGEMM` | `0` | `1` | 禁用 JIT DeepGEMM。 |

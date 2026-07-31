@@ -202,6 +202,20 @@ def test_guard_passes_and_preserves_shape_when_only_input_ids_change(tmp_path):
     assert workload_shape_sha256(dataset) == expected_shape
 
 
+def test_workload_shape_hash_tracks_timestamp_changes(tmp_path):
+    dataset = tmp_path / "dataset.jsonl"
+    _write_dataset(dataset)
+    expected_shape = workload_shape_sha256(dataset)
+    rows = [json.loads(line) for line in dataset.read_text().splitlines()]
+    rows[1]["timestamp"] = 0.5
+    dataset.write_text(
+        "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+
+    assert workload_shape_sha256(dataset) != expected_shape
+
+
 def test_guard_marks_empty_first_payload_and_first_replacement_as_retryable(tmp_path):
     dataset = tmp_path / "dataset.jsonl"
     metrics = tmp_path / "metrics.jsonl"

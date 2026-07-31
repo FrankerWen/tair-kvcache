@@ -10,6 +10,7 @@ from alignment_test_config import (
     config_from_environment,
     load_config,
     prepare_compare_root,
+    review_contract_sha256,
     validate_config,
 )
 from configured_sweep_runner import ConfiguredRunner, RunError
@@ -97,6 +98,32 @@ def test_new_compare_root_is_initialized_from_environment_and_defaults(
         )
     )
     assert payload["config_sha256"] == resolved.config_sha256
+    assert (
+        payload["review_contract_sha256"]
+        == resolved.review_contract_sha256
+    )
+
+
+def test_review_contract_ignores_only_candidate_search_controls():
+    config = config_from_environment({})
+    baseline = review_contract_sha256(config)
+
+    for key, value in (
+        ("WORKLOAD_TEXT_VALIDATION_MAX_ATTEMPTS", "32"),
+        ("WORKLOAD_TOKEN_BASE_STEP", "10000"),
+        ("WORKLOAD_CPU_TOKEN_PREFLIGHT", "0"),
+    ):
+        changed = {
+            **config,
+            "environment": {**config["environment"], key: value},
+        }
+        assert review_contract_sha256(changed) == baseline
+
+    changed_model = {
+        **config,
+        "environment": {**config["environment"], "NUM_LAYERS": "39"},
+    }
+    assert review_contract_sha256(changed_model) != baseline
 
 
 def test_single_nonstandard_toml_is_discovered(tmp_path):
@@ -299,6 +326,26 @@ def test_pointwise_physical_integrity_failure_does_not_retry_cpu():
     }
 
     assert ConfiguredRunner._gate_integrity_is_cpu_retryable(gate) is False
+
+
+def test_rps_high_mape_review_can_be_deferred(tmp_path):
+    resolved, _ = prepare_compare_root(tmp_path / "compare")
+    runner = ConfiguredRunner(
+        resolved,
+        "pointwise",
+        defer_rps_review=True,
+    )
+
+    assert runner._defer_mape_review("rps", 3) is True
+    assert runner._defer_mape_review("single_batch", 3) is False
+    assert runner._defer_mape_review("rps", 0) is False
+
+
+def test_rps_review_is_fail_fast_by_default(tmp_path):
+    resolved, _ = prepare_compare_root(tmp_path / "compare")
+    runner = ConfiguredRunner(resolved, "pointwise")
+
+    assert runner._defer_mape_review("rps", 3) is False
 
 
 def test_gpu_complete_cpu_missing_is_pending_cpu_processing(

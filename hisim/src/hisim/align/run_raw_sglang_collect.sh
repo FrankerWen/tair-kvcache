@@ -53,6 +53,8 @@ GSP_SESSION_PREFIX_WARMUP_RID_PREFIX="${GSP_SESSION_PREFIX_WARMUP_RID_PREFIX:-se
 SGLANG_RANDOM_SEED="${SGLANG_RANDOM_SEED:-1}"
 WORKLOAD_TEXT_VALIDATION="${WORKLOAD_TEXT_VALIDATION:-1}"
 WORKLOAD_EXPECTED_SHAPE_SHA256="${WORKLOAD_EXPECTED_SHAPE_SHA256:-}"
+WORKLOAD_CPU_TOKEN_PREFLIGHT="${WORKLOAD_CPU_TOKEN_PREFLIGHT:-1}"
+WORKLOAD_TEXT_REQUEST_CACHE_PATH="${WORKLOAD_TEXT_REQUEST_CACHE_PATH:-${RUN_ROOT}/workload_text_request_cache.json}"
 
 LOAD_FORMAT="${LOAD_FORMAT:-dummy}"
 MEM_FRACTION_STATIC="${MEM_FRACTION_STATIC:-0.70}"
@@ -119,9 +121,10 @@ validate_stream_text_output() {
 }
 
 write_bench_serving_dataset() {
-  "${PYTHON}" - "${BENCH_DATASET_PATH}" "${MODEL_DIR}" "${NUM_PROMPTS}" "${GENERATE_INPUT_LEN}" "${GENERATE_OUTPUT_LEN}" "${GENERATE_SHARED_PREFIX_LEN}" "${REQUEST_RATE}" "${GENERATE_TOKEN_BASE}" "${BENCH_REQUEST_ID_PREFIX}" "${BENCH_SEED}" "${RANDOM_RANGE_RATIO}" <<'PY'
+  "${PYTHON}" - "${BENCH_DATASET_PATH}" "${MODEL_DIR}" "${NUM_PROMPTS}" "${GENERATE_INPUT_LEN}" "${GENERATE_OUTPUT_LEN}" "${GENERATE_SHARED_PREFIX_LEN}" "${REQUEST_RATE}" "${GENERATE_TOKEN_BASE}" "${BENCH_REQUEST_ID_PREFIX}" "${BENCH_SEED}" "${RANDOM_RANGE_RATIO}" "${WORKLOAD_TEXT_REQUEST_CACHE_PATH}" <<'PY'
 import json
 import math
+import os
 import random
 import sys
 from pathlib import Path
@@ -137,6 +140,8 @@ token_base = int(sys.argv[8])
 rid_prefix = sys.argv[9]
 seed = int(sys.argv[10])
 range_ratio = float(sys.argv[11])
+request_cache_path = Path(sys.argv[12])
+cpu_token_preflight = str(os.environ.get("WORKLOAD_CPU_TOKEN_PREFLIGHT", "1")).lower() in {"1", "true", "yes", "on"}
 
 if num_prompts <= 0:
     raise SystemExit("NUM_PROMPTS must be > 0")
@@ -154,6 +159,18 @@ if config_path.exists():
 else:
     vocab_size = 32000
 max_token_id = max(vocab_size - 1, 1)
+special_ids = set()
+if config_path.exists():
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        for key in ("bos_token_id", "eos_token_id", "pad_token_id"):
+            value = config.get(key)
+            if isinstance(value, list):
+                special_ids.update(int(item) for item in value if item is not None)
+            elif value is not None:
+                special_ids.add(int(value))
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        special_ids = set()
 
 def token(seed_value: int) -> int:
     return 1 + (seed_value % max_token_id)
@@ -163,6 +180,21 @@ def varied_length(target: int, rng: random.Random) -> int:
         return target
     low = max(1, int(target * max(0.0, range_ratio)))
     return rng.randint(low, max(low, target))
+
+def cpu_sanitize_input_ids(input_ids: list[int]) -> tuple[list[int], int]:
+    if not cpu_token_preflight:
+        return input_ids, 0
+    replacements = 0
+    out = []
+    for token_id in input_ids:
+        value = int(token_id)
+        if value <= 0 or value > max_token_id or value in special_ids:
+            value = 1 + (value % max_token_id)
+            while value in special_ids:
+                value = 1 + (value % max_token_id)
+            replacements += 1
+        out.append(value)
+    return out, replacements
 
 if request_rate_raw.lower() == "inf":
     request_rate = math.inf
@@ -181,6 +213,21 @@ for idx in range(num_prompts):
 
 length_rng = random.Random(seed + 1)
 shared_prefix = [token(token_base + idx) for idx in range(prefix_len)]
+request_cache = {}
+if prefix_len == 0 and request_cache_path.is_file():
+    try:
+        payload = json.loads(request_cache_path.read_text(encoding="utf-8"))
+        if (
+            payload.get("schema") == "hisim_workload_text_request_cache.v1"
+            and int(payload.get("input_length", -1)) == input_len
+            and int(payload.get("output_length", -1)) == output_len
+            and int(payload.get("shared_prefix_length", -1)) == prefix_len
+        ):
+            request_cache = payload.get("rows") or {}
+    except (OSError, ValueError, json.JSONDecodeError):
+        request_cache = {}
+cache_hits = []
+cpu_prefilter_replacements = 0
 out_path.parent.mkdir(parents=True, exist_ok=True)
 with out_path.open("w", encoding="utf-8") as f:
     for req_idx in range(num_prompts):
@@ -189,18 +236,52 @@ with out_path.open("w", encoding="utf-8") as f:
         row_prefix_len = min(prefix_len, row_input_len)
         row_shared_prefix = shared_prefix[:row_prefix_len]
         suffix_len = row_input_len - row_prefix_len
-        suffix_base = token_base + 100_000 + req_idx * max(suffix_len, 1)
-        suffix = [token(suffix_base + offset) for offset in range(suffix_len)]
+        rid = f"{rid_prefix}_{req_idx:06d}"
+        cached = request_cache.get(rid) if isinstance(request_cache, dict) else None
+        cached_ids = cached.get("input_ids") if isinstance(cached, dict) else None
+        if (
+            isinstance(cached_ids, list)
+            and len(cached_ids) == row_input_len
+            and all(isinstance(token_id, int) for token_id in cached_ids)
+            and all(0 < int(token_id) <= max_token_id for token_id in cached_ids)
+            and not any(int(token_id) in special_ids for token_id in cached_ids)
+        ):
+            input_ids = [int(token_id) for token_id in cached_ids]
+            cache_hits.append(rid)
+        else:
+            suffix_base = token_base + 100_000 + req_idx * max(suffix_len, 1)
+            suffix = [token(suffix_base + offset) for offset in range(suffix_len)]
+            input_ids = row_shared_prefix + suffix
+            input_ids, replacements = cpu_sanitize_input_ids(input_ids)
+            cpu_prefilter_replacements += replacements
         row = {
-            "rid": f"{rid_prefix}_{req_idx:06d}",
+            "rid": rid,
             "timestamp": timestamps[req_idx],
             "input_length": row_input_len,
             "output_length": row_output_len,
-            "input_ids": row_shared_prefix + suffix,
+            "input_ids": input_ids,
             "output_ids": [],
             "final_prefix_cache_len": row_prefix_len,
         }
         f.write(json.dumps(row, sort_keys=True) + "\n")
+usage_path = out_path.parent / "workload_text_request_cache_usage.json"
+usage_path.write_text(
+    json.dumps(
+        {
+            "schema": "hisim_workload_text_request_cache_usage.v1",
+            "cache_path": str(request_cache_path),
+            "cache_hits": cache_hits,
+            "cache_hit_count": len(cache_hits),
+            "cpu_token_preflight": cpu_token_preflight,
+            "cpu_prefilter_replacements": cpu_prefilter_replacements,
+        },
+        ensure_ascii=False,
+        indent=2,
+        sort_keys=True,
+    )
+    + "\n",
+    encoding="utf-8",
+)
 PY
 }
 
@@ -240,11 +321,13 @@ rm -f \
   "${RAW_DIR}/client_metrics.jsonl" \
   "${RAW_DIR}/raw_events.jsonl" \
   "${RAW_DIR}/summary.json" \
-  "${RAW_DIR}/workload_text_guard.json"
+  "${RAW_DIR}/workload_text_guard.json" \
+  "${RUN_ROOT}/workload_text_request_cache_usage.json"
 
 materialize_canonical_workload
 
 export PYTHONPATH="${SCRIPT_DIR}:${COMPARE_PACKAGE_ROOT}:${HISIM_ROOT}/src:${SGLANG_ROOT}/python:${PYTHONPATH:-}"
+export WORKLOAD_CPU_TOKEN_PREFLIGHT
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${CACHE_ROOT}/xdg}"
 export HF_HOME="${HF_HOME:-${CACHE_ROOT}/hf}"
 export HF_HUB_CACHE="${HF_HUB_CACHE:-${HF_HOME}/hub}"

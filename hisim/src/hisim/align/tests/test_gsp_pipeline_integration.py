@@ -110,6 +110,26 @@ def test_b_mixed_point_contracts(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
+    ("scenario", "method", "point", "expected"),
+    [
+        ("c", "rps", 8, "64"),
+        ("c", "rps", 16, "128"),
+        ("c", "rps", 32, "128"),
+        ("d", "rps", 1, "128"),
+        ("d", "rps", 32, "128"),
+        ("d", "single_batch", 32, "64"),
+        ("a", "rps", 32, "64"),
+    ],
+)
+def test_rps_cuda_graph_policy_is_pointwise(
+    tmp_path, monkeypatch, scenario, method, point, expected
+):
+    monkeypatch.setattr(run_sweeps, "COMPARE_ROOT", tmp_path)
+    env, _, _ = run_sweeps.build_point_workload_env(scenario, method, point)
+    assert env["CUDA_GRAPH_MAX_BS"] == expected
+
+
+@pytest.mark.parametrize(
     ("required", "passed", "expected"),
     [
         (True, False, True),
@@ -142,6 +162,92 @@ def test_expected_round_robin_dispatch_handles_nonuniform_group_sizes():
     assert len(dispatch) == 96
     assert dispatch[:20] == [(group_id, 0) for group_id in range(20)]
     assert dispatch[-16:] == [(group_id, 4) for group_id in range(16)]
+
+
+def _canonical_actual_rows():
+    canonical = [
+        {
+            "rid": f"rid-{index}",
+            "input_ids": [index, index + 1],
+            "input_length": 2,
+            "output_length": 3,
+            "dispatch_index": index,
+        }
+        for index in range(3)
+    ]
+    actual = [
+        {
+            "rid": row["rid"],
+            "input_ids": list(row["input_ids"]),
+            "input_length": row["input_length"],
+            "requested_output_length": row["output_length"],
+            "output_length": row["output_length"],
+        }
+        for row in canonical
+    ]
+    return canonical, actual
+
+
+def test_actual_canonical_integrity_accepts_ingress_reorder_with_diagnostics():
+    canonical, actual = _canonical_actual_rows()
+    actual[1], actual[2] = actual[2], actual[1]
+
+    diagnostics, issues = run_sweeps.actual_canonical_workload_integrity(
+        canonical, actual
+    )
+
+    assert issues == []
+    assert diagnostics["actual_rid_order_mismatch_count"] == 2
+    assert diagnostics["actual_rid_order_inversion_count"] == 1
+    assert diagnostics["actual_missing_rid_count"] == 0
+    assert diagnostics["actual_extra_rid_count"] == 0
+
+
+def test_actual_canonical_integrity_rejects_missing_and_duplicate_rids():
+    canonical, actual = _canonical_actual_rows()
+    actual[2] = dict(actual[1])
+
+    diagnostics, issues = run_sweeps.actual_canonical_workload_integrity(
+        canonical, actual
+    )
+
+    assert diagnostics["actual_duplicate_rid_count"] == 1
+    assert diagnostics["actual_missing_rid_count"] == 1
+    assert "actual duplicate RID count=1" in issues
+    assert "actual missing RID count=1" in issues
+
+
+def test_actual_canonical_integrity_rejects_invalid_and_extra_rids():
+    canonical, actual = _canonical_actual_rows()
+    invalid = dict(actual[0], rid=None)
+    actual.append(invalid)
+
+    diagnostics, issues = run_sweeps.actual_canonical_workload_integrity(
+        canonical, actual
+    )
+
+    assert diagnostics["actual_invalid_rid_count"] == 1
+    assert diagnostics["actual_extra_rid_count"] == 1
+    assert "actual invalid RID count=1" in issues
+    assert "actual extra RID count=1" in issues
+
+
+def test_actual_canonical_integrity_rejects_content_and_shape_changes():
+    canonical, actual = _canonical_actual_rows()
+    actual[0]["input_ids"] = [9, 9]
+    actual[1]["input_length"] = 7
+    actual[2]["requested_output_length"] = 4
+    actual[2]["output_length"] = 2
+
+    diagnostics, issues = run_sweeps.actual_canonical_workload_integrity(
+        canonical, actual
+    )
+
+    assert diagnostics["actual_input_ids_mismatch_count"] == 1
+    assert diagnostics["actual_input_length_mismatch_count"] == 1
+    assert diagnostics["actual_requested_output_length_mismatch_count"] == 1
+    assert diagnostics["actual_output_length_mismatch_count"] == 1
+    assert len(issues) == 4
 
 
 def _client_args(workload_path: Path) -> argparse.Namespace:

@@ -1,12 +1,15 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 from pointwise_mape_gate import (
+    INTEGRITY_EXIT_CODE,
     MAPE_REVIEW_EXIT_CODE,
     NATURAL_CLASSIFICATION,
     OPERATOR_CLASSIFICATION,
     REVIEW_SCHEMA,
     evaluate_point,
+    expected_request_count_from_resolved,
     point_key,
 )
 
@@ -131,6 +134,7 @@ def evaluate_single(
     compare_root: Path,
     *,
     config_sha256: str = "config-a",
+    review_contract_sha256: str | None = None,
 ) -> tuple[int, dict]:
     return evaluate_point(
         compare_root=compare_root,
@@ -142,6 +146,7 @@ def evaluate_single(
         threshold_percent=5.0,
         expected_gpu_count=2,
         expected_request_count=1,
+        review_contract_sha256=review_contract_sha256,
     )
 
 
@@ -224,12 +229,50 @@ def test_operator_error_review_has_distinct_status(tmp_path):
     )
 
 
+def test_review_contract_ignores_neutral_full_config_hash_change(tmp_path):
+    _, mape_path = make_single_batch_point(tmp_path, metric_mape=6.0)
+    reviews = {
+        "schema": REVIEW_SCHEMA,
+        "reviews": {
+            point_key("single_batch", "a", 1): {
+                "classification": NATURAL_CLASSIFICATION,
+                "reason": "The reviewed point artifact is unchanged.",
+                "config_sha256": "config-a",
+                "review_contract_sha256": "review-a",
+                "mape_sha256": __import__("hashlib").sha256(
+                    mape_path.read_bytes()
+                ).hexdigest(),
+            }
+        },
+    }
+    write_json(tmp_path / "pointwise_reviews.json", reviews)
+
+    accepted_code, accepted = evaluate_single(
+        tmp_path,
+        config_sha256="config-b",
+        review_contract_sha256="review-a",
+    )
+    stale_code, stale = evaluate_single(
+        tmp_path,
+        config_sha256="config-b",
+        review_contract_sha256="review-b",
+    )
+
+    assert accepted_code == 0
+    assert accepted["status"] == "accepted_natural_deviation"
+    assert stale_code == MAPE_REVIEW_EXIT_CODE
+    assert (
+        stale["review"]["mismatch_reason"]
+        == "review_contract_sha256_stale"
+    )
+
+
 def test_rps_gate_uses_formal_acc_artifact(tmp_path):
     point_root = tmp_path / "sweep_a_rps_point_1"
     expected = 3
     write_json(
         point_root / "raw_sglang" / "summary.json",
-        {"num_requests": expected, "completed": expected},
+        {"completed": expected},
     )
     write_json(
         point_root / "actual" / "summary.json",
@@ -291,4 +334,35 @@ def test_rps_gate_uses_formal_acc_artifact(tmp_path):
     assert gate["mape"]["contract"] == "formal_acc_bench"
     assert gate["mape"]["artifact"].endswith(
         "acc_bench/compare/acc_bench_mape.json"
+    )
+    assert gate["integrity"]["requests"]["raw"] == {
+        "num_requests": None,
+        "completed": expected,
+    }
+
+
+def test_pointwise_gate_rejects_raw_summary_without_request_count(tmp_path):
+    point_root, _ = make_single_batch_point(tmp_path, metric_mape=1.0)
+    write_json(point_root / "raw_sglang" / "summary.json", {})
+
+    exit_code, gate = evaluate_single(tmp_path)
+
+    assert exit_code == INTEGRITY_EXIT_CODE
+    assert gate["status"] == "failed_integrity"
+    assert "raw_request_count:missing" in gate["integrity"]["issues"]
+
+
+def test_expected_request_count_reuses_sweep_workload_contract(monkeypatch):
+    resolved = SimpleNamespace(environment={"GSP_RPS_NUM_PROMPTS": "96"})
+    monkeypatch.delenv("GSP_RPS_NUM_PROMPTS", raising=False)
+
+    assert expected_request_count_from_resolved(
+        resolved, "single_batch", "a", 32
+    ) == 32
+    assert expected_request_count_from_resolved(resolved, "rps", "a", 1) == 30
+    assert expected_request_count_from_resolved(resolved, "rps", "a", 2) == 60
+    assert expected_request_count_from_resolved(resolved, "rps", "a", 8) == 120
+    assert (
+        expected_request_count_from_resolved(resolved, "rps", "b_mixed", 1)
+        == 96
     )

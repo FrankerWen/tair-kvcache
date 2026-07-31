@@ -294,6 +294,7 @@ def test_generated_prefix_retry_advances_content_seed(tmp_path, monkeypatch):
         "scenario": run_root.name,
         "content_parameter": "GSP_CONTENT_SEED",
         "base_content_value": "11",
+        "shape_sha256_schema": sweeps.WORKLOAD_SHAPE_SHA256_SCHEMA,
         "current_content_value": "11",
         "selected_content_value": None,
         "expected_shape_sha256": hashlib.sha256(b"shape").hexdigest(),
@@ -337,12 +338,40 @@ def test_passed_candidate_cache_is_reused_across_compare_roots_but_raw_guard_is_
 
     assert env_b["GENERATE_TOKEN_BASE"] == "5000"
     assert env_b["WORKLOAD_TEXT_CANDIDATE_SOURCE"] == "fingerprint_cache"
-    assert env_b["WORKLOAD_EXPECTED_SHAPE_SHA256"] == guard_a["shape_sha256"]
+    assert env_b["WORKLOAD_EXPECTED_SHAPE_SHA256"] == ""
     assert sweeps.workload_text_guard_matches(run_b, "raw", env_b) is False
     assert not sweeps.workload_text_state_path(run_b).exists()
 
 
-def test_candidate_cache_fingerprint_changes_with_point_model_and_topology(
+def test_legacy_point_state_does_not_reuse_an_unversioned_shape_hash(
+    tmp_path, monkeypatch
+):
+    _configure_small_rps(monkeypatch, tmp_path)
+    env, _, _ = sweeps.build_point_workload_env("a", "rps", 1)
+    run_root = sweeps.Path(env["RUN_ROOT"])
+    sweeps._write_workload_text_state(
+        run_root,
+        {
+            "schema": "hisim_workload_text_validation.v1",
+            "scenario": run_root.name,
+            "content_parameter": "GENERATE_TOKEN_BASE",
+            "base_content_value": "1000",
+            "current_content_value": "2000",
+            "expected_shape_sha256": "unversioned-shape",
+            "candidate_values": ["1000", "2000"],
+            "attempts": [],
+        },
+    )
+
+    sweeps.POINT_WORKLOAD_CONTENT_OVERRIDES.clear()
+    resumed_env, _, _ = sweeps.build_point_workload_env("a", "rps", 1)
+
+    assert resumed_env["GENERATE_TOKEN_BASE"] == "2000"
+    assert resumed_env["WORKLOAD_TEXT_CANDIDATE_SOURCE"] == "point_state"
+    assert resumed_env["WORKLOAD_EXPECTED_SHAPE_SHA256"] == ""
+
+
+def test_candidate_cache_fingerprint_is_shared_across_point_and_request_rate(
     tmp_path, monkeypatch
 ):
     source_root = tmp_path / "source"
@@ -356,9 +385,12 @@ def test_candidate_cache_fingerprint_changes_with_point_model_and_topology(
     _write_metrics_and_guard(source_env, phase="raw", passed=True)
     sweeps.record_workload_text_guard(source_run, "raw", source_env, returncode=0)
 
-    def fresh_env(compare_root, *, point=1, model_dir=None, tp_size=None):
+    def fresh_env(
+        compare_root, *, point=1, input_len=4, model_dir=None, tp_size=None
+    ):
         sweeps.POINT_WORKLOAD_CONTENT_OVERRIDES.clear()
         monkeypatch.setattr(sweeps, "COMPARE_ROOT", compare_root)
+        monkeypatch.setitem(sweeps.SCENARIOS["a"], "input_len", input_len)
         monkeypatch.setenv("GENERATE_TOKEN_BASE", "1000")
         if model_dir is None:
             monkeypatch.delenv("MODEL_DIR", raising=False)
@@ -372,14 +404,100 @@ def test_candidate_cache_fingerprint_changes_with_point_model_and_topology(
         return env
 
     point_env = fresh_env(tmp_path / "different_point", point=2)
+    input_env = fresh_env(tmp_path / "different_input", input_len=8)
     model_env = fresh_env(
         tmp_path / "different_model", model_dir=tmp_path / "other_model"
     )
     topology_env = fresh_env(tmp_path / "different_topology", tp_size=2)
 
-    assert point_env["GENERATE_TOKEN_BASE"] == "1000"
+    source_fingerprint, source_payload = sweeps.workload_text_candidate_fingerprint(
+        source_run, source_env
+    )
+    point_fingerprint, point_payload = sweeps.workload_text_candidate_fingerprint(
+        sweeps.Path(point_env["RUN_ROOT"]), point_env
+    )
+
+    assert point_env["GENERATE_TOKEN_BASE"] == "5000"
+    assert point_env["WORKLOAD_TEXT_CANDIDATE_SOURCE"] == "fingerprint_cache"
+    assert source_fingerprint == point_fingerprint
+    assert source_payload == point_payload
+    assert "point" not in source_payload
+    assert "REQUEST_RATE" not in source_payload["workload"]
+    assert "NUM_PROMPTS" not in source_payload["workload"]
+    assert source_payload["workload"]["GENERATE_INPUT_LEN"] == "4"
+    assert input_env["GENERATE_TOKEN_BASE"] == "1000"
     assert model_env["GENERATE_TOKEN_BASE"] == "1000"
     assert topology_env["GENERATE_TOKEN_BASE"] == "1000"
+
+
+def test_legacy_point_scoped_candidate_cache_is_migrated(tmp_path, monkeypatch):
+    source_root = tmp_path / "source"
+    target_root = tmp_path / "target"
+    cache_dir = tmp_path / "shared_candidate_cache"
+    _configure_small_rps(monkeypatch, source_root)
+    monkeypatch.setenv("WORKLOAD_TEXT_CANDIDATE_CACHE_DIR", str(cache_dir))
+    monkeypatch.setenv("GENERATE_TOKEN_BASE", "5000")
+    source_env, _, _ = sweeps.build_point_workload_env("a", "rps", 1)
+    source_run = sweeps.Path(source_env["RUN_ROOT"])
+    _, current_payload = sweeps.workload_text_candidate_fingerprint(
+        source_run, source_env
+    )
+
+    legacy_payload = dict(current_payload)
+    legacy_payload["schema"] = (
+        sweeps.LEGACY_WORKLOAD_TEXT_CANDIDATE_FINGERPRINT_SCHEMA
+    )
+    legacy_payload["point"] = source_run.name
+    legacy_payload["workload"] = dict(current_payload["workload"])
+    legacy_payload["workload"]["NUM_PROMPTS"] = source_env["NUM_PROMPTS"]
+    legacy_payload["workload"]["REQUEST_RATE"] = source_env["REQUEST_RATE"]
+    legacy_serialized = json.dumps(
+        legacy_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    legacy_fingerprint = hashlib.sha256(legacy_serialized).hexdigest()
+    cache_dir.mkdir(parents=True)
+    (cache_dir / f"{legacy_fingerprint}.json").write_text(
+        json.dumps(
+            {
+                "schema": sweeps.WORKLOAD_TEXT_CANDIDATE_CACHE_SCHEMA,
+                "fingerprint": legacy_fingerprint,
+                "fingerprint_payload": legacy_payload,
+                "candidates": [
+                    {
+                        "content_parameter": "GENERATE_TOKEN_BASE",
+                        "content_value": "5000",
+                        "raw_passed": True,
+                        "actual_passed": True,
+                        "shape_sha256": hashlib.sha256(b"shape").hexdigest(),
+                        "source_point": source_run.name,
+                        "updated_at_unix": 1.0,
+                    }
+                ],
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    sweeps.POINT_WORKLOAD_CONTENT_OVERRIDES.clear()
+    monkeypatch.setattr(sweeps, "COMPARE_ROOT", target_root)
+    monkeypatch.setenv("GENERATE_TOKEN_BASE", "1000")
+    target_env, _, _ = sweeps.build_point_workload_env("a", "rps", 2)
+    target_run = sweeps.Path(target_env["RUN_ROOT"])
+    migrated_path = sweeps.workload_text_candidate_cache_path(
+        target_run, target_env
+    )
+
+    assert target_env["GENERATE_TOKEN_BASE"] == "5000"
+    assert target_env["WORKLOAD_TEXT_CANDIDATE_SOURCE"] == "fingerprint_cache"
+    assert migrated_path.is_file()
+    migrated = json.loads(migrated_path.read_text(encoding="utf-8"))
+    assert migrated["fingerprint_payload"]["schema"].endswith(".v2")
+    assert "NUM_PROMPTS" not in migrated["fingerprint_payload"]["workload"]
+    assert "REQUEST_RATE" not in migrated["fingerprint_payload"]["workload"]
+    assert migrated["migrated_from_fingerprints"] == [legacy_fingerprint]
 
 
 def test_actual_passed_candidate_is_preferred_over_raw_only_candidate(
@@ -413,3 +531,46 @@ def test_actual_passed_candidate_is_preferred_over_raw_only_candidate(
     target_env, _, _ = sweeps.build_point_workload_env("a", "rps", 1)
     assert target_env["GENERATE_TOKEN_BASE"] == "6000"
     assert target_env["WORKLOAD_TEXT_CANDIDATE_SOURCE"] == "fingerprint_cache"
+
+
+def test_request_cache_retains_only_non_invalid_rows(tmp_path, monkeypatch):
+    _configure_small_rps(monkeypatch, tmp_path)
+    env, _, _ = sweeps.build_point_workload_env("a", "rps", 1)
+    run_root = sweeps.Path(env["RUN_ROOT"])
+    _write_dataset(env)
+
+    failed_guard = _write_metrics_and_guard(env, phase="raw", passed=False)
+    sweeps.record_workload_text_guard(run_root, "raw", env, returncode=86)
+    request_cache = json.loads(
+        sweeps.workload_text_request_cache_path(run_root, env).read_text()
+    )
+    assert "bench_serving_000000" not in request_cache["rows"]
+    assert len(request_cache["rows"]) == int(env["NUM_PROMPTS"]) - 1
+    assert failed_guard["retryable"] is True
+
+    env["GENERATE_TOKEN_BASE"] = "2000"
+    _write_dataset(env)
+    _write_metrics_and_guard(env, phase="raw", passed=False)
+    # The synthetic helper marks request 0 invalid on every failed guard; the
+    # previously safe rows remain reusable until a guard explicitly invalidates
+    # them.
+    sweeps.record_workload_text_guard(run_root, "raw", env, returncode=86)
+    request_cache = json.loads(
+        sweeps.workload_text_request_cache_path(run_root, env).read_text()
+    )
+    assert "bench_serving_000000" not in request_cache["rows"]
+    assert len(request_cache["rows"]) == int(env["NUM_PROMPTS"]) - 1
+
+
+def test_mixed_request_cache_is_not_promoted_to_whole_candidate(tmp_path, monkeypatch):
+    _configure_small_rps(monkeypatch, tmp_path)
+    env, _, _ = sweeps.build_point_workload_env("a", "rps", 1)
+    run_root = sweeps.Path(env["RUN_ROOT"])
+    _write_dataset(env)
+    guard = _write_metrics_and_guard(env, phase="raw", passed=True)
+    guard["request_cache_reused"] = True
+    guard["content_mode"] = "mixed_request_cache"
+    sweeps._update_workload_text_candidate_cache(
+        run_root, env, phase="raw", guard=guard
+    )
+    assert not sweeps.workload_text_candidate_cache_path(run_root, env).exists()

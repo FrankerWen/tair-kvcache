@@ -140,6 +140,7 @@ DEFAULT_ENVIRONMENT: dict[str, str] = {
     "WORKLOAD_TEXT_VALIDATION": "1",
     "WORKLOAD_TEXT_VALIDATION_MAX_ATTEMPTS": "8",
     "WORKLOAD_TOKEN_BASE_STEP": "1000",
+    "WORKLOAD_CPU_TOKEN_PREFLIGHT": "1",
     "WORKLOAD_CONTENT_SEED_STEP": "1",
     "WORKLOAD_EXPECTED_SHAPE_SHA256": "",
     "WORKLOAD_TEXT_CANDIDATE_CACHE": "1",
@@ -153,6 +154,18 @@ DEFAULT_ENVIRONMENT: dict[str, str] = {
     "SWEEP_POINT_TIMEOUT_SEC": "14400",
     "ACC_BENCH_POINT_TIMEOUT_SEC": "14400",
 }
+
+
+# These controls only change how candidate content is searched before a real
+# collection. They do not change an already-collected point or its MAPE
+# artifact, so changing them must not invalidate a completed point review.
+REVIEW_NEUTRAL_ENVIRONMENT_KEYS = frozenset(
+    {
+        "WORKLOAD_TEXT_VALIDATION_MAX_ATTEMPTS",
+        "WORKLOAD_TOKEN_BASE_STEP",
+        "WORKLOAD_CPU_TOKEN_PREFLIGHT",
+    }
+)
 
 
 class ConfigError(ValueError):
@@ -182,6 +195,10 @@ class ResolvedConfig:
     @property
     def monitor(self) -> dict[str, Any]:
         return self.config["monitor"]
+
+    @property
+    def review_contract_sha256(self) -> str:
+        return review_contract_sha256(self.config)
 
 
 def _env_value(
@@ -518,6 +535,17 @@ def normalized_config_sha256(config: Mapping[str, Any]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def review_contract_sha256(config: Mapping[str, Any]) -> str:
+    """Hash config fields that can change an existing point's attribution."""
+    review_config = dict(config)
+    review_config["environment"] = {
+        key: value
+        for key, value in config["environment"].items()
+        if key not in REVIEW_NEUTRAL_ENVIRONMENT_KEYS
+    }
+    return normalized_config_sha256(review_config)
+
+
 def _derive_environment(
     compare_root: Path,
     config: Mapping[str, Any],
@@ -606,6 +634,7 @@ def _resolved_payload(resolved: ResolvedConfig) -> dict[str, Any]:
         "schema": "hisim_alignment_resolved_contract.v1",
         "config_path": str(resolved.config_path),
         "config_sha256": resolved.config_sha256,
+        "review_contract_sha256": resolved.review_contract_sha256,
         "compare_root": str(resolved.compare_root),
         "name": resolved.config["name"],
         "suite": resolved.suite,

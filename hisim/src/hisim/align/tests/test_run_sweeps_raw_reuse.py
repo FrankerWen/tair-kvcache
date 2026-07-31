@@ -4,6 +4,107 @@ from types import SimpleNamespace
 import run_sweeps as sweeps
 
 
+def _write_minimal_acc_reuse_artifacts(run_root):
+    acc_dir = run_root / sweeps.ACC_BENCH_DIR
+    compare_dir = run_root / sweeps.ACC_BENCH_COMPARE_DIR
+    (run_root / "raw_sglang").mkdir(parents=True)
+    (run_root / "bench_serving_dataset.jsonl").write_text("{}\n", encoding="utf-8")
+    (run_root / "raw_sglang" / "client_metrics.jsonl").write_text(
+        "{}\n", encoding="utf-8"
+    )
+    for subdir in ("hisim", "hisim_aic"):
+        target = acc_dir / subdir
+        target.mkdir(parents=True)
+        (target / "bench_metrics.json").write_text(
+            json.dumps({"schema": "hisim_acc_bench_metrics_summary.v1"}) + "\n",
+            encoding="utf-8",
+        )
+    compare_dir.mkdir(parents=True)
+    (compare_dir / sweeps.ACC_BENCH_HISIM_MAPE_FILENAME).write_text(
+        json.dumps(
+            {
+                "schema": "hisim_acc_bench_compare.v2",
+                "prediction": "hisim",
+                "prediction_time_domain": "bench_serving_simulation",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (acc_dir / "run_commands.json").write_text(
+        json.dumps(
+            {
+                "schema": "hisim_acc_bench_run_commands.v2",
+                "commands": {
+                    "raw_client": [],
+                    "hisim_client": [],
+                    "hisim_server": [],
+                    "hisim_aic_client": [],
+                },
+                "steps": {
+                    "hisim_client": {"ran": True},
+                    "hisim_server": {"ran": True},
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return {
+        "artifacts": {
+            "raw_output_jsonl": str(
+                run_root / "raw_sglang" / "client_metrics.jsonl"
+            )
+        },
+        "dataset": {
+            "path": str(run_root / "bench_serving_dataset.jsonl"),
+            "token_base": 1000,
+        },
+        "workload": {"method": "rps"},
+    }
+
+
+def test_acc_raw_reuse_legacy_workload_does_not_require_gsp_manifest(
+    tmp_path, monkeypatch
+):
+    run_root = tmp_path / "sweep_a_rps_point_1"
+    report = _write_minimal_acc_reuse_artifacts(run_root)
+    monkeypatch.setattr(sweeps, "workload_text_guard_matches", lambda *_: True)
+    monkeypatch.setattr(
+        sweeps,
+        "workload_manifest_matches_env",
+        lambda *_: (_ for _ in ()).throw(
+            AssertionError("legacy workload must not require a GSP manifest")
+        ),
+    )
+
+    assert sweeps.acc_bench_result_matches_raw_lead(
+        run_root,
+        report,
+        {"GENERATE_TOKEN_BASE": "1000"},
+    )
+
+
+def test_acc_raw_reuse_canonical_workload_still_requires_matching_manifest(
+    tmp_path, monkeypatch
+):
+    run_root = tmp_path / "sweep_b_mixed_rps_point_1"
+    report = _write_minimal_acc_reuse_artifacts(run_root)
+    monkeypatch.setattr(sweeps, "workload_text_guard_matches", lambda *_: True)
+    monkeypatch.setattr(sweeps, "workload_manifest_matches_env", lambda *_: False)
+
+    assert not sweeps.acc_bench_result_matches_raw_lead(
+        run_root,
+        report,
+        {
+            "CANONICAL_WORKLOAD_PATH": str(
+                run_root / "bench_serving_dataset.jsonl"
+            ),
+            "GENERATE_TOKEN_BASE": "1000",
+        },
+    )
+
+
 def test_explicit_acc_raw_reuse_never_launches_physical_collection(
     tmp_path, monkeypatch
 ):

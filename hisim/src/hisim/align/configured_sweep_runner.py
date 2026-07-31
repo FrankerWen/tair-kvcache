@@ -69,10 +69,15 @@ class ConfiguredRunner:
         self,
         resolved: ResolvedConfig,
         mode: str,
+        *,
+        defer_rps_review: bool = False,
     ) -> None:
         self.resolved = resolved
         self.root = resolved.compare_root
         self.mode = mode
+        # RPS review is intentionally deferred until every RPS point has
+        # completed, while single-batch review remains fail-fast.
+        self.defer_rps_review = defer_rps_review
         self.python = Path(resolved.environment["PYTHON"])
         self.state_path = self.root / "full_run_state.json"
         self.current_phase = "initializing"
@@ -910,6 +915,13 @@ class ConfiguredRunner:
             return {}
         return payload if isinstance(payload, dict) else {}
 
+    def _defer_mape_review(self, method: str, gate_code: int) -> bool:
+        return (
+            self.defer_rps_review
+            and method == "rps"
+            and gate_code == 3
+        )
+
     def run_pointwise(self) -> int:
         marker_names = {self.mode, "pointwise"}
         exit_paths = [self.root / f"{name}.exitcode" for name in marker_names]
@@ -979,6 +991,19 @@ class ConfiguredRunner:
                                             f"point_{point}/pointwise_gate.json"
                                         )
                                     ),
+                                )
+                                continue
+                            if self._defer_mape_review(method, gate_code):
+                                self._set_pointwise_status(
+                                    progress,
+                                    key,
+                                    "requires_review_deferred",
+                                    gate_status=gate_status,
+                                    high_mape=gate.get("high_mape"),
+                                )
+                                self.log(
+                                    f"point={key} high MAPE deferred until "
+                                    "all RPS points complete"
                                 )
                                 continue
                             if gate_code == 3:
@@ -1152,6 +1177,19 @@ class ConfiguredRunner:
                         gate_status = str(
                             gate.get("status") or "failed_integrity"
                         )
+                        if self._defer_mape_review(method, gate_code):
+                            self._set_pointwise_status(
+                                progress,
+                                key,
+                                "requires_review_deferred",
+                                gate_status=gate_status,
+                                high_mape=gate.get("high_mape"),
+                            )
+                            self.log(
+                                f"point={key} high MAPE deferred until "
+                                "all RPS points complete"
+                            )
+                            continue
                         if gate_code == 3:
                             self._set_pointwise_status(
                                 progress,
@@ -1401,6 +1439,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Adopt a changed config despite existing artifacts.",
     )
+    parser.add_argument(
+        "--defer-rps-review",
+        action="store_true",
+        help="Run all RPS points before stopping for high-MAPE review.",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
     for command in (
         "init",
@@ -1469,7 +1512,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"[configured] resolved hash: {resolved.config_sha256}")
             return 0
 
-        runner = ConfiguredRunner(resolved, args.command.replace("-", "_"))
+        runner = ConfiguredRunner(
+            resolved,
+            args.command.replace("-", "_"),
+            defer_rps_review=args.defer_rps_review,
+        )
         if args.command in {"full", "resume"}:
             runner.mode = args.command
             if resolved.suite["execution_order"] == ["pointwise"]:

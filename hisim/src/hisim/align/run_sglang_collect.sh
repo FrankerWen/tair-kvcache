@@ -240,6 +240,36 @@ with out_path.open("w", encoding="utf-8") as f:
 PY
 }
 
+reuse_raw_guarded_bench_dataset() {
+  local raw_guard_path="${RUN_ROOT}/raw_sglang/workload_text_guard.json"
+  [[ -s "${BENCH_DATASET_PATH}" && -s "${raw_guard_path}" ]] || return 1
+  "${PYTHON}" - "${BENCH_DATASET_PATH}" "${raw_guard_path}" "${GENERATE_TOKEN_BASE}" "${NUM_PROMPTS}" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+dataset_path = Path(sys.argv[1])
+guard_path = Path(sys.argv[2])
+content_value = str(sys.argv[3])
+expected_request_count = int(sys.argv[4])
+try:
+    guard = json.loads(guard_path.read_text(encoding="utf-8"))
+    dataset_sha256 = hashlib.sha256(dataset_path.read_bytes()).hexdigest()
+except (OSError, ValueError, json.JSONDecodeError):
+    raise SystemExit(1)
+valid = (
+    guard.get("phase") == "raw"
+    and guard.get("passed") is True
+    and guard.get("content_parameter") == "GENERATE_TOKEN_BASE"
+    and str(guard.get("content_value")) == content_value
+    and int(guard.get("expected_request_count") or -1) == expected_request_count
+    and guard.get("dataset_sha256") == dataset_sha256
+)
+raise SystemExit(0 if valid else 1)
+PY
+}
+
 materialize_canonical_workload() {
   if [[ -z "${CANONICAL_WORKLOAD_PATH}" ]]; then
     return
@@ -677,7 +707,11 @@ case "${WORKLOAD_MODE}" in
   bench|bench_serving)
     echo "Running bench_serving normal workload"
     if [[ -z "${CANONICAL_WORKLOAD_PATH}" ]]; then
-      write_bench_serving_dataset
+      if reuse_raw_guarded_bench_dataset; then
+        echo "Reusing byte-identical raw-guarded bench dataset for actual collection"
+      else
+        write_bench_serving_dataset
+      fi
     fi
     ACTUAL_BENCH_ARGS=(
       -m hisim.simulation.bench_serving
