@@ -26,6 +26,11 @@ METRIC_KEYS = [
     "mean_e2e_latency_ms",
     "input_throughput",
 ]
+SIMULATION_FRAMEWORK_TOPOLOGY = {
+    "tp_size": 1,
+    "ep_size": 1,
+    "dp_size": 1,
+}
 
 
 def env_bool(name: str, default: bool = False) -> bool:
@@ -335,7 +340,17 @@ def enable_native_collection_env(
     return out
 
 
-def base_server_args(args: argparse.Namespace, port: int) -> list[str]:
+def base_server_args(
+    args: argparse.Namespace,
+    port: int,
+    *,
+    tp_size: int | None = None,
+    ep_size: int | None = None,
+    dp_size: int | None = None,
+) -> list[str]:
+    framework_tp_size = args.tp_size if tp_size is None else tp_size
+    framework_ep_size = args.ep_size if ep_size is None else ep_size
+    framework_dp_size = args.dp_size if dp_size is None else dp_size
     cmd = [
         "--model-path",
         args.model_dir,
@@ -344,11 +359,11 @@ def base_server_args(args: argparse.Namespace, port: int) -> list[str]:
         "--port",
         str(port),
         "--tp-size",
-        str(args.tp_size),
+        str(framework_tp_size),
         "--ep-size",
-        str(args.ep_size),
+        str(framework_ep_size),
         "--dp-size",
-        str(args.dp_size),
+        str(framework_dp_size),
         "--moe-a2a-backend",
         args.sglang_moe_a2a_backend,
         "--moe-runner-backend",
@@ -399,6 +414,28 @@ def base_server_args(args: argparse.Namespace, port: int) -> list[str]:
     if args.ingress_envelope_mode == "auto":
         cmd.append("--enable-metrics")
     return cmd
+
+
+def simulation_server_args(args: argparse.Namespace, port: int) -> list[str]:
+    """Launch one CPU SGLang rank while the predictor models target topology."""
+    return base_server_args(
+        args,
+        port,
+        **SIMULATION_FRAMEWORK_TOPOLOGY,
+    )
+
+
+def simulation_server_env(env: dict[str, str]) -> dict[str, str]:
+    """Keep formal HiSim simulation independent from physical GPU availability."""
+    out = dict(env)
+    out["SGLANG_USE_CPU_ENGINE"] = "1"
+    out["CUDA_VISIBLE_DEVICES"] = ""
+    out["REAL_CUDA_VISIBLE_DEVICES"] = ""
+    out["FLASHINFER_DISABLE_VERSION_CHECK"] = "1"
+    # A caller's physical multi-rank binding is incompatible with the official
+    # single-rank simulation framework topology.
+    out.pop("SGLANG_CPU_OMP_THREADS_BIND", None)
+    return out
 
 
 def resolve_acc_aic_runtime_config(args: argparse.Namespace) -> dict[str, object]:
@@ -1073,6 +1110,17 @@ def make_run_command_manifest(args: argparse.Namespace, dataset_info: dict) -> d
         "schema": "hisim_acc_bench_run_commands.v2",
         "cwd": str(SCRIPT_DIR),
         "dataset": dataset_info,
+        "topology": {
+            "framework": {
+                **SIMULATION_FRAMEWORK_TOPOLOGY,
+                "device": "cpu",
+            },
+            "predictor": {
+                "tp_size": args.tp_size,
+                "ep_size": args.ep_size,
+                "dp_size": args.dp_size,
+            },
+        },
         "commands": {},
         "steps": {},
     }
@@ -1642,7 +1690,7 @@ def main() -> int:
         hisim_output_dir = args.hisim_dir / "hisim_output"
         if hisim_output_dir.exists():
             shutil.rmtree(hisim_output_dir)
-        hisim_env = dict(env)
+        hisim_env = simulation_server_env(env)
         hisim_env["HISIM_OUTPUT_DIR"] = str(hisim_output_dir)
         hisim_env["HISIM_SIMULATION_MODE"] = "OFFLINE"
         hisim_env["HISIM_SGLANG_CMP_OUT_DIR"] = str(args.hisim_dir)
@@ -1660,7 +1708,7 @@ def main() -> int:
                 args.python,
                 "-m",
                 "hisim.simulation.sglang.launch_server",
-                *base_server_args(args, args.sim_port),
+                *simulation_server_args(args, args.sim_port),
                 "--sim-config-path",
                 str(hisim_config_path),
             ]
@@ -1772,18 +1820,17 @@ def main() -> int:
     sim_output_dir = args.sim_dir / "hisim_output"
     if sim_output_dir.exists():
         shutil.rmtree(sim_output_dir)
-    sim_env = dict(env)
+    sim_env = simulation_server_env(env)
     sim_env["HISIM_OUTPUT_DIR"] = str(sim_output_dir)
     sim_env["HISIM_SIMULATION_MODE"] = "OFFLINE"
     sim_env["HISIM_SGLANG_CMP_OUT_DIR"] = str(args.sim_dir)
     sim_env["HISIM_CONFIG_PATH"] = str(sim_config_path)
-    sim_env.setdefault("SGLANG_USE_CPU_ENGINE", os.environ.get("SGLANG_USE_CPU_ENGINE", "0"))
     try:
         sim_cmd = [
             args.python,
             "-m",
             "hisim.simulation.sglang.launch_server",
-            *base_server_args(args, args.sim_port),
+            *simulation_server_args(args, args.sim_port),
             "--sim-config-path",
             str(sim_config_path),
         ]

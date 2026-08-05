@@ -83,7 +83,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dp-size", type=int, default=1)
     parser.add_argument("--moe-a2a-backend", default="none")
     parser.add_argument("--moe-runner-backend", default="auto")
-    parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--device",
+        default=os.environ.get("HISIM_REPLAY_DEVICE", "cpu"),
+        choices=["cpu", "cuda"],
+        help=(
+            "Device used by the single-rank SGLang scheduler shell. The target "
+            "TP/EP/DP topology remains in the HiSim predictor config."
+        ),
+    )
     parser.add_argument("--load-format", default="dummy")
     parser.add_argument("--backend-version", default="0.5.9")
     parser.add_argument(
@@ -552,6 +560,9 @@ def write_sim_config(
             "tp_size": args.tp_size,
             "ep_size": args.ep_size,
             "dp_size": args.dp_size,
+            # Keep the predictor's physical attention contract independent of
+            # any backend substitution used by a CPU-only scheduler shell.
+            "attention_backend": aic_runtime_config["attention_backend"],
             "moe_a2a_backend": args.moe_a2a_backend,
             "moe_runner_backend": args.moe_runner_backend,
             "backend_name": "sglang",

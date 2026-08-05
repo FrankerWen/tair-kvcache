@@ -176,6 +176,7 @@ def test_decode_predictor_passes_unique_kv_tokens_without_changing_latency_shape
     runtime = predictor._session.runtime_config
     assert predictor._session.mode == "static_gen"
     assert runtime.batch_size == 4  # CUDA Graph shape is still padded.
+    assert runtime.generation_active_tokens == 3
     assert runtime.isl == 100
     assert runtime.kv_cache_num_tokens == 146
     assert latency == 0.001

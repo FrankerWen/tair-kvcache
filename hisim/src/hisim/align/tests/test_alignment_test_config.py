@@ -277,6 +277,12 @@ def test_forced_cpu_refresh_never_recollects_gpu_artifacts(
     assert env["SKIP_AIC_REPLAY"] == "0"
     assert env["SKIP_COMPARE"] == "0"
     assert env["SKIP_AIC_COMPARE"] == "0"
+    assert env["SGLANG_USE_CPU_ENGINE"] == "1"
+    assert env["CUDA_VISIBLE_DEVICES"] == resolved.environment["CUDA_VISIBLE_DEVICES"]
+    assert (
+        env["REAL_CUDA_VISIBLE_DEVICES"]
+        == resolved.environment["REAL_CUDA_VISIBLE_DEVICES"]
+    )
 
 
 def test_pointwise_execution_order_is_supported():

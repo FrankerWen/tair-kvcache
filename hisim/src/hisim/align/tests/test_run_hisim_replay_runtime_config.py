@@ -149,6 +149,7 @@ def test_sim_config_records_canonical_workload_identity(tmp_path):
         backend_version="0.5.9",
     )
     runtime = {
+        "attention_backend": "fa3",
         "module_kv_cache_data_type": "FP8",
         "cuda_graph_enabled": True,
         "cuda_graph_padding_enabled": True,
@@ -168,6 +169,7 @@ def test_sim_config_records_canonical_workload_identity(tmp_path):
     assert config["predictor"]["workload_path"] == identity["path"]
     assert config["predictor"]["workload_sha256"] == identity["sha256"]
     assert config["predictor"]["strict_workload_distribution"] is True
+    assert config["scheduler"]["attention_backend"] == "fa3"
 
 
 def test_trace_replay_sim_config_does_not_claim_aic_provenance(tmp_path):
@@ -195,6 +197,7 @@ def test_trace_replay_sim_config_does_not_claim_aic_provenance(tmp_path):
         backend_version="0.5.9",
     )
     runtime = {
+        "attention_backend": "fa3",
         "module_kv_cache_data_type": "FP8",
         "cuda_graph_enabled": True,
         "cuda_graph_padding_enabled": True,

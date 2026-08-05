@@ -102,6 +102,7 @@ class ConfiguredRunner:
         env = self.base_env()
         env.update(
             {
+                "SGLANG_USE_CPU_ENGINE": "0",
                 "FORCE_RECOLLECT": "0",
                 "FORCE_RAW_LEAD": "0",
                 "FORCE_ACC_BENCH": "0",
@@ -132,6 +133,7 @@ class ConfiguredRunner:
         env = self.base_env()
         env.update(
             {
+                "SGLANG_USE_CPU_ENGINE": "1",
                 "SKIP_COLLECT": "1",
                 "SKIP_RAW_SGLANG_COLLECT": "1",
                 "ACC_BENCH_REUSE_RAW": "1",
@@ -141,6 +143,7 @@ class ConfiguredRunner:
                 "FORCE_ACC_BENCH": "1" if force_acc else "0",
             }
         )
+        env.pop("SGLANG_CPU_OMP_THREADS_BIND", None)
         if force_replay:
             env.update(
                 {

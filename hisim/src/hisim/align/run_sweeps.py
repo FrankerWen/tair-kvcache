@@ -431,6 +431,8 @@ def apply_execution_phase_contract(
     environ["ACC_BENCH_FORCE_RAW"] = "0"
     environ["FORCE_RECOLLECT"] = "0"
     environ["FORCE_RAW_LEAD"] = "0"
+    environ["SGLANG_USE_CPU_ENGINE"] = "1"
+    environ.pop("SGLANG_CPU_OMP_THREADS_BIND", None)
 
 
 def workload_text_validation_applicable(

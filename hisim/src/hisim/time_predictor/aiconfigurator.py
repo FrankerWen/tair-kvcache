@@ -834,6 +834,7 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
                     batch_size=effective_batch_size,
                     isl=isl,
                     osl=2,
+                    generation_active_tokens=batch.batch_size,
                     kv_cache_num_tokens=batch.unique_kv_cache_tokens(
                         per_request_extra=2
                     ),
@@ -843,6 +844,7 @@ class AIConfiguratorTimePredictor(InferTimePredictor):
                     batch_size=effective_batch_size,
                     isl=isl,
                     osl=2,
+                    generation_active_tokens=batch.batch_size,
                     gen_seq_imbalance_correction_scale=float(gen_attn_scale),
                     kv_cache_num_tokens=batch.unique_kv_cache_tokens(
                         per_request_extra=2

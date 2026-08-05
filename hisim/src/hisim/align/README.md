@@ -2,8 +2,10 @@
 
 This directory contains the HiSim/SGLang alignment sweep entrypoint:
 
-- `run_sweeps.py`: runs ACC accuracy points, acc-debug diagnostics, and regenerates sweep reports.
+- `run_configured_sweep.sh`: preferred entrypoint for a compare root controlled by `alignment_test.toml`.
+- `run_sweeps.py`: lower-level runner for selected GPU/CPU phases, ACC accuracy points, diagnostics, and report regeneration.
 - `run_align_pipeline.sh`: lower-level single-point trace/replay/compare pipeline used by the debug chain.
+- `CONFIGURED_SWEEP.md`: configured-run contract, staged execution, and resume behavior.
 - `alignment_pipeline_details.md`: background, pipeline internals, workload modes, and semantic trace details.
 - `aic_tp_moe_modeling.md`: ordinary DeepSeek TP+EP 的通信、Prefill MLA 建模动机、旧行为差异和验证结果。
 
@@ -12,12 +14,23 @@ This directory contains the HiSim/SGLang alignment sweep entrypoint:
 Always set `COMPARE_ROOT` to a run-specific directory. Point artifacts, aggregate DB files, plots, and final reports are written under this root.
 
 ```bash
-export ALIGN_DIR=/workspace/hisim_align/tair-kvcache/hisim/src/hisim/align
+export ALIGN_DIR=/workspace/hisim_align/tair-kvcache_recorded_integration/hisim/src/hisim/align
 export PY=/workspace/hisim_align/hisim_sglang_align/.venv-hisim/bin/python
 export COMPARE_ROOT=/workspace/hisim_align/hisim_sglang_compare_my_run
 
 cd "$ALIGN_DIR"
 ```
+
+For an existing configured compare root, load its resolved environment before
+calling `run_sweeps.py` directly:
+
+```bash
+source "$COMPARE_ROOT/run_contract.env"
+```
+
+`run_contract.env` is generated from `alignment_test.toml`; it carries the
+model, target TP/EP/DP topology, AIC data path, workload, ports, and Python
+path used by that compare root. The configured runner loads it automatically.
 
 The final report index is:
 
@@ -38,7 +51,7 @@ Related aggregate files are also kept in `COMPARE_ROOT`, including `sweep_result
 
 Default full sweep scope:
 
-- scenarios: `a`, `b`, `c`, `d`
+- scenarios: `a`, `b`, `b_mixed`, `c`, `d`
 - methods: `single_batch`, `rps`
 - points: `1 2 4 8 16 24 32`
 
@@ -50,7 +63,39 @@ $PY run_sweeps.py --scenario c --method rps --point 16 --chain acc-debug
 
 If `--point` is omitted while a scenario or method is selected, the default point list is used.
 
-## New Runs
+## Configured Runs (Recommended)
+
+Initialize a compare root without starting collection, then inspect or edit
+`alignment_test.toml`:
+
+```bash
+"$ALIGN_DIR/run_configured_sweep.sh" --compare-root "$COMPARE_ROOT" init
+```
+
+Run the complete configured suite or resume it after an interruption:
+
+```bash
+"$ALIGN_DIR/run_configured_sweep.sh" --compare-root "$COMPARE_ROOT" full
+"$ALIGN_DIR/run_configured_sweep.sh" --compare-root "$COMPARE_ROOT" resume
+```
+
+Run one configured method or point:
+
+```bash
+"$ALIGN_DIR/run_configured_sweep.sh" --compare-root "$COMPARE_ROOT" rps
+"$ALIGN_DIR/run_configured_sweep.sh" --compare-root "$COMPARE_ROOT" rps b 1
+"$ALIGN_DIR/run_configured_sweep.sh" --compare-root "$COMPARE_ROOT" single-batch a 32
+```
+
+These configured method commands include the physical GPU phase when it is
+missing or stale, followed by CPU replay/simulation/compare. They are not the
+CPU-only iteration command described below.
+
+## Direct `run_sweeps.py` Commands
+
+Use the lower-level runner for a new unconfigured experiment or when selecting
+an execution phase explicitly. For an existing configured root, source
+`$COMPARE_ROOT/run_contract.env` first.
 
 Run a quick pilot:
 
@@ -170,39 +215,94 @@ COMPARE_ROOT=$COMPARE_ROOT $PY run_sweeps.py \
   --scenario c --method rps --point 32 --chain acc-debug
 ```
 
+## Re-run CPU Replay Only
+
+This is the normal iteration path after changing HiSim scheduling, replay, or
+AIC prediction code while the existing physical `raw_sglang/` and `actual/`
+artifacts are still valid. It does not initialize CUDA or collect from a real
+SGLang server.
+
+First make sure the intended `alignment_test.toml` exists, generate or refresh
+its environment snapshot, and load it. Do not accept generated defaults for an
+old artifact root without auditing them against that run.
+
+```bash
+export ALIGN_DIR=/workspace/hisim_align/tair-kvcache_recorded_integration/hisim/src/hisim/align
+export COMPARE_ROOT=/workspace/models/H100_bkup/h20_tp8ep8_layer39_normal_recorded_acc_debug
+
+"$ALIGN_DIR/run_configured_sweep.sh" --compare-root "$COMPARE_ROOT" init
+source "$COMPARE_ROOT/run_contract.env"
+```
+
+Force the debug replay, AIC replay, compares, formal ACC simulations, and
+reports for one point while forbidding physical recollection:
+
+```bash
+SKIP_REPLAY=0 \
+SKIP_COMPARE=0 \
+SKIP_AIC_REPLAY=0 \
+SKIP_AIC_COMPARE=0 \
+FORCE_ACC_BENCH=1 \
+HISIM_REPLAY_DEVICE=cpu \
+"$PYTHON" "$ALIGN_DIR/run_sweeps.py" \
+  --scenario b --method rps --point 1 \
+  --chain acc-debug --execution-phase cpu
+```
+
+Select several existing points with the plural selectors, for example:
+
+```bash
+SKIP_REPLAY=0 SKIP_COMPARE=0 \
+SKIP_AIC_REPLAY=0 SKIP_AIC_COMPARE=0 \
+FORCE_ACC_BENCH=1 \
+HISIM_REPLAY_DEVICE=cpu \
+"$PYTHON" "$ALIGN_DIR/run_sweeps.py" \
+  --scenarios a b b_mixed --methods rps --points 1 2 4 \
+  --chain acc-debug --execution-phase cpu
+```
+
+The CPU phase enforces the following safety contract:
+
+- `SKIP_COLLECT=1`, `SKIP_RAW_SGLANG_COLLECT=1`, and
+  `ACC_BENCH_REUSE_RAW=1` are forced; `FORCE_RECOLLECT=1`,
+  `FORCE_RAW_LEAD=1`, and `ACC_BENCH_FORCE_RAW=1` are rejected.
+- The SGLang scheduler shell runs as a single-rank CPU process. Its framework
+  topology is TP1/EP1/DP1, while the HiSim/AIC predictor config retains the
+  target topology from `run_contract.env`, for example TP8/EP8/DP1.
+- `HISIM_REPLAY_DEVICE=cpu` is the current default and is shown explicitly to
+  prevent an inherited shell override from selecting CUDA.
+- Physical GPU/NUMA rank binding is not reused by the CPU scheduler shell;
+  `SGLANG_CPU_OMP_THREADS_BIND` is removed. A target TP rank is not mapped to a
+  NUMA node during replay.
+- Missing or incompatible physical artifacts cause the run to fail closed;
+  the CPU phase never falls back to recollection.
+
+`--report-only` is different: it only renders aggregate JSON, Markdown, and
+plots from existing point outputs. It neither replays nor recomputes compares,
+and cannot be combined with `--execution-phase cpu`.
+
 ## Regenerate Reports From Existing Artifacts
 
 Use `--report-only` to rebuild reports without collecting traces, replaying HiSim, or recomputing compares.
 
-Full report from an existing `COMPARE_ROOT`:
+For a configured compare root, use the configured runner so the TOML contract
+is loaded automatically:
 
 ```bash
-COMPARE_ROOT=/workspace/hisim_align/hisim_sglang_compare_existing \
-$PY run_sweeps.py --report-only
+"$ALIGN_DIR/run_configured_sweep.sh" --compare-root "$COMPARE_ROOT" report-only
 ```
 
-ACC-only artifact directory:
+For lower-level subset rendering, source the resolved environment first:
 
 ```bash
-COMPARE_ROOT=/workspace/hisim_align/hisim_sglang_compare_acc_only \
-$PY run_sweeps.py --report-only --chain acc
+source "$COMPARE_ROOT/run_contract.env"
+"$PYTHON" "$ALIGN_DIR/run_sweeps.py" \
+  --report-only --scenario c --method single_batch --point 32
 ```
 
-In report-only mode, `--chain` is only documentary; no execution chain is run. If only ACC artifacts exist, the ACC report is populated and missing diagnostic sections are marked `N/A`.
-
-acc-debug artifact directory:
-
-```bash
-COMPARE_ROOT=/workspace/hisim_align/hisim_sglang_compare_acc_debug \
-$PY run_sweeps.py --report-only --chain acc-debug
-```
-
-Regenerate a report for only one point or subset:
-
-```bash
-COMPARE_ROOT=/workspace/hisim_align/hisim_sglang_compare_existing \
-$PY run_sweeps.py --report-only --scenario c --method single_batch --point 32
-```
+In report-only mode, `--chain` is only documentary; no execution chain is run.
+If only ACC artifacts exist, the ACC report is populated and missing
+diagnostic sections are marked `N/A`.
 
 ## Expected Artifact Layout
 
@@ -322,30 +422,35 @@ When those files are missing but `raw_sglang/client_metrics.jsonl`,
 already present, backfill the RPS blue line without recollecting actual traces:
 
 ```bash
-COMPARE_ROOT=/workspace/hisim_align/hisim_sglang_compare_existing \
+export COMPARE_ROOT=/workspace/hisim_align/hisim_sglang_compare_existing
+source "$COMPARE_ROOT/run_contract.env"
+
 ACC_BENCH_REUSE_RAW=1 \
 SKIP_COLLECT=1 \
 SKIP_REPLAY=1 \
 SKIP_AIC_REPLAY=1 \
-$PY run_sweeps.py --method rps --chain acc
+"$PYTHON" "$ALIGN_DIR/run_sweeps.py" --method rps --chain acc
 ```
 
-This reuses the raw lead baseline when it is valid. If the log says
-`RUNNING raw lead baseline`, it is running a real SGLang raw bench_serving
-baseline for that point; it is not running the debug `actual/` trace collector,
-but it is still a real serving run.
+This reuses the raw lead baseline when it is valid. With explicit
+`ACC_BENCH_REUSE_RAW=1`, an unavailable or incompatible raw lead fails instead
+of starting physical collection. Without that explicit reuse contract, a log
+line containing `RUNNING raw lead baseline` means a real SGLang
+`bench_serving` baseline is being collected; it is not CPU-only replay.
 
 If the existing AIC ACC results are already good and only the non-AIC HiSim
 blue line needs to be refreshed, add `ACC_BENCH_HISIM_ONLY=1`:
 
 ```bash
-COMPARE_ROOT=/workspace/hisim_align/hisim_sglang_compare_existing \
+export COMPARE_ROOT=/workspace/hisim_align/hisim_sglang_compare_existing
+source "$COMPARE_ROOT/run_contract.env"
+
 ACC_BENCH_REUSE_RAW=1 \
 ACC_BENCH_HISIM_ONLY=1 \
 SKIP_COLLECT=1 \
 SKIP_REPLAY=1 \
 SKIP_AIC_REPLAY=1 \
-$PY run_sweeps.py --method rps --chain acc
+"$PYTHON" "$ALIGN_DIR/run_sweeps.py" --method rps --chain acc
 ```
 
 `ACC_BENCH_HISIM_ONLY=1` only refreshes:
@@ -361,8 +466,7 @@ inputs and existing AIC ACC artifacts are present.
 After any subset backfill, regenerate the full report index and plots:
 
 ```bash
-COMPARE_ROOT=/workspace/hisim_align/hisim_sglang_compare_existing \
-$PY run_sweeps.py --full --report-only
+"$ALIGN_DIR/run_configured_sweep.sh" --compare-root "$COMPARE_ROOT" report-only
 ```
 
 For fresh `--chain acc-debug` runs, RPS ACC is deferred until after the debug

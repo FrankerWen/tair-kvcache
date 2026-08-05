@@ -28,6 +28,9 @@ def test_cpu_phase_forces_physical_collection_off():
     assert env["FORCE_RECOLLECT"] == "0"
     assert env["FORCE_RAW_LEAD"] == "0"
     assert env["SKIP_REPLAY"] == "0"
+    assert env["SGLANG_USE_CPU_ENGINE"] == "1"
+    assert "CUDA_VISIBLE_DEVICES" not in env
+    assert "REAL_CUDA_VISIBLE_DEVICES" not in env
 
 
 @pytest.mark.parametrize(

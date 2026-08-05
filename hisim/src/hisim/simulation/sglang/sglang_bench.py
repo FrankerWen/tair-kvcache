@@ -347,21 +347,29 @@ def _normalize_minimal_replay_args(server_args: ServerArgs) -> None:
     if _replay_overlap_configured():
         server_args.disable_overlap_schedule = not _replay_overlap_enabled()
 
-    if getattr(server_args, "device", None) != "cuda":
-        return
+    if getattr(server_args, "device", None) == "cpu":
+        attention_backend = getattr(server_args, "attention_backend", None)
+        if attention_backend != "torch_native":
+            logger.warning(
+                "Minimal CPU replay changes scheduler-shell attention_backend "
+                "from %s to torch_native; predictor backend is unchanged.",
+                attention_backend,
+            )
+            server_args.attention_backend = "torch_native"
 
-    visible_gpus = _cuda_device_count()
-    if visible_gpus and server_args.tp_size > visible_gpus:
-        logger.warning(
-            "Clamping replay tp_size from %s to visible CUDA device count %s.",
-            server_args.tp_size,
-            visible_gpus,
-        )
-        server_args.tp_size = visible_gpus
+    if getattr(server_args, "device", None) == "cuda":
+        visible_gpus = _cuda_device_count()
+        if visible_gpus and server_args.tp_size > visible_gpus:
+            logger.warning(
+                "Clamping replay tp_size from %s to visible CUDA device count %s.",
+                server_args.tp_size,
+                visible_gpus,
+            )
+            server_args.tp_size = visible_gpus
 
     if server_args.tp_size != 1:
         logger.warning(
-            "Minimal replay mode reduces tp_size from %s to 1 to avoid Engine init SIGKILL.",
+            "Minimal replay mode reduces tp_size from %s to 1 for the scheduler shell.",
             server_args.tp_size,
         )
         server_args.tp_size = 1
